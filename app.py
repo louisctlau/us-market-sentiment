@@ -1779,8 +1779,6 @@ def _tab_gex():
                "as S&P 500 / Nasdaq 100 / Russell 2000 proxies. Positive GEX = "
                "dealers long gamma (dampens moves); negative = short gamma "
                "(amplifies moves). Nearest 3 expiries, prior-day open interest. [gex-v5]")
-    st.caption("Chain data: Yahoo Finance option chains (~15 min delayed), "
-               "cached up to 1h — ↻ Refresh reloads.")
 
     st.subheader("GEX history — SPY")
     _gh = load_gex_history()
@@ -1851,6 +1849,30 @@ def _tab_gex():
     with ThreadPoolExecutor(max_workers=3) as _ex:
         _gex = {etf: (g, err) for etf, g, err
                 in _ex.map(_try_gex, ["SPY", "QQQ", "IWM"])}
+    # Chain-data stamp: the caption must state the ACTUAL source serving
+    # these panels. Live dicts carry no "as_of"; archive dicts do
+    # (snapshot date — same wording as the per-ETF labels below).
+    _live = [e for e in ("SPY", "QQQ", "IWM")
+             if _gex[e][0] is not None and not _gex[e][0].get("as_of")]
+    _arch = {e: _gex[e][0]["as_of"] for e in ("SPY", "QQQ", "IWM")
+             if _gex[e][0] is not None and _gex[e][0].get("as_of")}
+    _arch_date = (", ".join(sorted({str(d) for d in _arch.values()}))
+                  if _arch else "")
+    if _arch and not _live:
+        st.caption(f"Chain data: daily archive snapshot (as of {_arch_date} "
+                   f"close) — live chain unavailable, retries every 5 min. "
+                   f"↻ Refresh reloads.")
+    elif _live and not _arch:
+        st.caption("Chain data: live Yahoo Finance option chains "
+                   "(~15 min delayed), cached up to 1h — ↻ Refresh reloads.")
+    elif _live and _arch:
+        st.caption(f"Chain data: live Yahoo Finance option chains for "
+                   f"{', '.join(_live)}; {', '.join(_arch)} on the daily "
+                   f"archive snapshot (as of {_arch_date} close). Cached up "
+                   f"to 1h — ↻ Refresh reloads.")
+    else:
+        st.caption("Chain data unavailable — live chain and daily archive "
+                   "both failed. ↻ Refresh reloads.")
     for name, etf in [("S&P 500", "SPY"), ("Nasdaq 100", "QQQ"),
                       ("Russell 2000", "IWM")]:
         g, err = _gex[etf]
