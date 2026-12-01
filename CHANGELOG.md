@@ -1,3 +1,7 @@
+## 2026-12-01 — Briefing deltas now read the frozen daily snapshot (Sectors +18.9 vs +19.1)
+- The Overview briefing's "Biggest sleeve mover" and the day-over-day caption recomputed yesterday from live price frames, while "What changed" read the frozen 17:30 snapshot in `data/history.json` — so Sectors read +18.9 in one place and +19.1 in the other (Nov 30: frozen 28.27 vs 9.14 = +19.13).
+- `_tab_overview` now resolves the prior-day sleeves from the latest history record when one exists (the same record "What changed" uses), falling back to the recomputed prior only when no snapshot exists yet. Verified on the Nov 30 data: briefing and "What changed" agree on all five price sleeves (Sectors +19.1). The headline 3-day average is unchanged (still recomputed past components, by design).
+
 ## 2026-11-27 — `use_container_width` migrated to `width="stretch"` (deprecated in Streamlit 1.64)
 - All 45 `use_container_width=True` call sites in `app.py` (Plotly charts, dataframes, the Refresh button) now use `width="stretch"` — the documented replacement. Behaviour is unchanged: charts and tables were already full-width, and the button keeps stretching (buttons default to `width="content"`, so the explicit value matters there).
 - `requirements.txt` floor raised to `streamlit>=1.47`, the version that introduced the `width` parameter. Verified locally with AppTest: no exceptions, app renders.

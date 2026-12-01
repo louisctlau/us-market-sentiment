@@ -689,9 +689,19 @@ def _tab_overview():
     data_key = _s["data_key"]
     st.caption(f"Data as of {_DATA_ASOF} · composite & sleeves from live feeds; "
                "history panels read data/history.json.")
+    # --- Prior-day sleeves: prefer the frozen daily snapshot so the
+    # briefing (and the day-over-day caption below) agree with
+    # "What changed" — all three then read the same yesterday. Falls back
+    # to the recomputed prior when no snapshot exists yet (first days).
+    _hist = load_history(history_mtime)
+    _prev = H.latest_record(_hist, before=_today.isoformat())
+    if _prev and _prev.get("sleeves"):
+        _prior_comps = {k: (float(v),) for k, v in _prev["sleeves"].items()}
+    else:
+        _prior_comps = past_comps[0]
     # --- Today's briefing: 3-bullet synthesis ---
     _reg = S.regime(score)
-    _deltas = SA.sleeve_deltas(components, past_comps[0])
+    _deltas = SA.sleeve_deltas(components, _prior_comps)
     _mover = max(_deltas.items(), key=lambda kv: abs(kv[1])) if _deltas else None
     _nc = _next_catalysts(_today)
     if _nc:
@@ -742,7 +752,7 @@ def _tab_overview():
                            key="dl_composite_hist")
         st.plotly_chart(SA.attribution_figure(breakdown, S.WEIGHTS),
                         width="stretch")
-        _yd = SA.sleeve_deltas(components, past_comps[0])
+        _yd = SA.sleeve_deltas(components, _prior_comps)
         if _yd:
             _rows = sorted(_yd.items(), key=lambda kv: kv[1])
             st.caption("Day-over-day sleeve change, in points (price-based "
@@ -761,9 +771,8 @@ def _tab_overview():
                              for k, w in S.WEIGHTS.items()) + ".")
 
     # --- What changed vs the latest daily history record ---
+    # (_hist / _prev resolved above, shared with the briefing deltas.)
     st.subheader("What changed")
-    _hist = load_history(history_mtime)
-    _prev = H.latest_record(_hist, before=_today.isoformat())
     if not _prev or not _prev.get("sleeves"):
         st.info("Daily history is still accumulating — the first snapshot "
                 "lands after today's close.")
