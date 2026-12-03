@@ -381,14 +381,30 @@ def gex_by_strike(etf: str, n_expiries: int = 3) -> dict:
 
 def gex_chart(g: dict, title: str) -> go.Figure:
     """Net GEX by strike ($M per 1-pt move): call gamma up, put gamma down.
-    Spot, walls, zero-gamma overlaid."""
+    Spot, walls, zero-gamma overlaid. Bars are grouped into strike
+    buckets for readability — $1 strikes across ±8% make ~120 hairline
+    bars on SPY; bucketing (~24 bars) keeps the shape while each bar
+    stays wide enough to read. Walls, flip and totals are still
+    computed on the $1 strikes in _aggregate, so only the display
+    is binned."""
     df = g["strikes"]
     spot = g["spot"]
     df = df[(df["strike"] >= spot * 0.92) & (df["strike"] <= spot * 1.08)]
-    y = df["net_gex"]
+    width = 5 if spot >= 400 else (2 if spot >= 150 else 1)
+    binned = df.assign(
+        bucket=(df["strike"] // width * width).astype(int)).groupby(
+        "bucket", as_index=False)["net_gex"].sum()
+    binned["centre"] = binned["bucket"] + width / 2
+    binned["label"] = (binned["bucket"].astype(str) + "–"
+                       + (binned["bucket"] + width).astype(str))
+    y = binned["net_gex"]
     colors = ["#2ecc71" if v >= 0 else "#e74c3c" for v in y]
-    fig = go.Figure(go.Bar(x=df["strike"], y=y, marker_color=colors,
-                           name="GEX by strike ($M/pt)"))
+    fig = go.Figure(go.Bar(x=binned["centre"], y=y, marker_color=colors,
+                           name="GEX by strike ($M/pt)",
+                           customdata=binned["label"],
+                           hovertemplate="Strikes %{customdata}<br>"
+                                         "Net GEX $%{y:+.0f}M/pt"
+                                         "<extra></extra>"))
     fig.add_vline(x=spot, line_color="#1f77b4", line_width=2,
                   annotation_text=f"Spot {spot:.0f}")
     if g["put_wall"]:
@@ -400,10 +416,10 @@ def gex_chart(g: dict, title: str) -> go.Figure:
     if g["zero_gamma"]:
         fig.add_vline(x=g["zero_gamma"], line_color="#f1c40f", line_dash="dot",
                       annotation_text=f"γflip {g['zero_gamma']:.0f}")
-    fig.update_layout(title=title, height=380, margin=dict(t=40, b=10),
-                      xaxis_title="Strike",
+    fig.update_layout(title=title, height=420, margin=dict(t=40, b=10),
+                      xaxis_title=f"Strike (${width} buckets)",
                       yaxis_title="Net GEX ($M per 1-pt move)",
-                      bargap=0.1)
+                      bargap=0.15)
     return fig
 
 
