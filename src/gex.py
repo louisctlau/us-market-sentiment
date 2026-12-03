@@ -409,26 +409,29 @@ def gex_chart(g: dict, title: str) -> go.Figure:
     # other (e.g. SPY Dec 2: spot 739, put wall 738, call wall 739),
     # so their top-of-chart labels used to print on top of each other.
     # Stagger them down from the top in fixed 20px steps so each label
-    # stays legible, with a light backing so it reads over the bars.
+    # stays legible, and give each label its own line's colour as the
+    # background, with the text in whichever of black/white contrasts
+    # best against it (WCAG: spot blue -> white 4.8:1, put green ->
+    # black 10.0:1, call red -> black 5.5:1, flip yellow -> black 12.6:1).
     fig.add_vline(x=spot, line_color="#1f77b4", line_width=2,
                   annotation_text=f"Spot {spot:.0f}",
                   annotation_position="top", annotation_yshift=0,
-                  annotation_bgcolor="rgba(255,255,255,0.85)")
+                  annotation_bgcolor="#1f77b4", annotation_font_color="white")
     if g["put_wall"]:
         fig.add_vline(x=g["put_wall"], line_color="#2ecc71", line_dash="dash",
                       annotation_text=f"Put wall {g['put_wall']:.0f}",
                       annotation_position="top", annotation_yshift=-20,
-                      annotation_bgcolor="rgba(255,255,255,0.85)")
+                      annotation_bgcolor="#2ecc71", annotation_font_color="black")
     if g["call_wall"]:
         fig.add_vline(x=g["call_wall"], line_color="#e74c3c", line_dash="dash",
                       annotation_text=f"Call wall {g['call_wall']:.0f}",
                       annotation_position="top", annotation_yshift=-40,
-                      annotation_bgcolor="rgba(255,255,255,0.85)")
+                      annotation_bgcolor="#e74c3c", annotation_font_color="black")
     if g["zero_gamma"]:
         fig.add_vline(x=g["zero_gamma"], line_color="#f1c40f", line_dash="dot",
                       annotation_text=f"γflip {g['zero_gamma']:.0f}",
                       annotation_position="top", annotation_yshift=-60,
-                      annotation_bgcolor="rgba(255,255,255,0.85)")
+                      annotation_bgcolor="#f1c40f", annotation_font_color="black")
     fig.update_layout(title=title, height=420, margin=dict(t=40, b=10),
                       xaxis_title=f"Strike (${width} buckets)",
                       yaxis_title="Net GEX ($M per 1-pt move)",
