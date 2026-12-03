@@ -303,7 +303,7 @@ ARCHIVED_CHAIN_URL = ("https://raw.githubusercontent.com/louisctlau/"
 
 
 def gex_from_archive(etf: str, n_expiries: int = 3) -> dict:
-    """Per-strike GEX from the latest daily archive snapshot (the
+    """Per-strike GEX from the latest archive snapshot (the
     asset-mix repo's data/latest_gex_chains.csv, built by the 17:00
     archive job from the previous close's full chains).
 

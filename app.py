@@ -538,7 +538,7 @@ def load_dashboard_state():
         spy_gex = load_gex("SPY")
     except Exception:
         # Live chains fail most days now (Yahoo 429 / CBOE 403) — fall
-        # back to the latest daily archive snapshot, same as the GEX tab,
+        # back to the latest archive snapshot, same as the GEX tab,
         # so Positioning scores real dealer gamma instead of neutral 50.
         try:
             spy_gex = load_gex_archive("SPY")
@@ -1844,7 +1844,7 @@ def _tab_gex():
     # thread-safe). Each load is bounded to ~1 min in src/gex.py, so the
     # tab can never hang the way it did on 2026-11-20 midday. When the
     # live chain fails (Yahoo 429 / CBOE 403), fall back to the latest
-    # daily archive snapshot so the chart still renders, labelled with
+    # archive snapshot so the chart still renders, labelled with
     # its snapshot date — only a missing archive leaves "unavailable".
     def _try_gex(etf):
         try:
@@ -1868,8 +1868,8 @@ def _tab_gex():
     _arch_date = (", ".join(sorted({str(d) for d in _arch.values()}))
                   if _arch else "")
     if _arch and not _live:
-        st.caption(f"Chain data: daily archive snapshot (as of {_arch_date} "
-                   f"close) — live chain unavailable, retries every 5 min. "
+        st.caption(f"Chain data: archive snapshot (as of {_arch_date}) "
+                   f"— live chain unavailable, retries every 5 min. "
                    f"↻ Refresh reloads.")
     elif _live and not _arch:
         st.caption("Chain data: live Yahoo Finance option chains "
