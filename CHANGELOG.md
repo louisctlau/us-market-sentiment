@@ -1,6 +1,7 @@
 ## 2026-12-03 — GEX by-strike bars grouped into strike buckets (readability)
 - SPY showed ~118 hairline bars ($1 strikes across ±8% of spot), each a few pixels wide and hard to read. `gex_chart()` in `src/gex.py` now groups strikes into buckets for display only — $5 for SPY/QQQ, $2 for IWM — giving ~22–24 wide bars per chart, with hover showing the strike range and value and the x-axis labelled with the bucket width.
 - Walls, γflip and totals are untouched: they are still computed on the $1 strikes in `_aggregate`; only the display is binned. Verified on the Dec 2 archive snapshot: SPY 118 → 24 bars, QQQ 107 → 22, IWM 53 → 23, binned sums exactly equal the window sums, spot/wall/flip lines intact. The CSV download still carries the $1 strikes.
+- Follow-up the same day: the spot / put-wall / call-wall labels printed on top of each other (SPY Dec 2: spot 739, put wall 738, call wall 739). The four line labels are now staggered down from the top in 20px steps (Spot, Put wall, Call wall, γflip) with a light backing so they read over the bars. Verified locally on all three tickers: four distinct label positions, bars unchanged.
 
 ## 2026-12-01 — Briefing deltas now read the frozen daily snapshot (Sectors +18.9 vs +19.1)
 - The Overview briefing's "Biggest sleeve mover" and the day-over-day caption recomputed yesterday from live price frames, while "What changed" read the frozen 17:30 snapshot in `data/history.json` — so Sectors read +18.9 in one place and +19.1 in the other (Nov 30: frozen 28.27 vs 9.14 = +19.13).
