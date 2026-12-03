@@ -210,10 +210,10 @@ def load_gex(etf: str):
     return G.gex_by_strike(etf)
 
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=900)
 def load_gex_archive(etf: str):
     # Archive fallback when both live sources fail (Yahoo 429 / CBOE
-    # 403): the daily archive's latest chain snapshot, same shape as
+    # 403): the archive's latest chain snapshot, same shape as
     # gex_by_strike plus "as_of". Failures raise, never cached.
     return G.gex_from_archive(etf)
 
@@ -1876,11 +1876,11 @@ def _tab_gex():
                    "(~15 min delayed), cached up to 1h — ↻ Refresh reloads.")
     elif _live and _arch:
         st.caption(f"Chain data: live Yahoo Finance option chains for "
-                   f"{', '.join(_live)}; {', '.join(_arch)} on the daily "
-                   f"archive snapshot (as of {_arch_date} close). Cached up "
+                   f"{', '.join(_live)}; {', '.join(_arch)} on the "
+                   f"archive snapshot (as of {_arch_date}). Cached up "
                    f"to 1h — ↻ Refresh reloads.")
     else:
-        st.caption("Chain data unavailable — live chain and daily archive "
+        st.caption("Chain data unavailable — live chain and archive "
                    "both failed. ↻ Refresh reloads.")
     for name, etf in [("S&P 500", "SPY"), ("Nasdaq 100", "QQQ"),
                       ("Russell 2000", "IWM")]:
@@ -1892,7 +1892,7 @@ def _tab_gex():
                 # dead live chain still leaves something true on screen.
                 _last = _gh.iloc[-1]
                 st.info(f"Live chain unavailable ({err}) — showing the "
-                        f"latest daily archive snapshot instead.")
+                        f"latest archive snapshot instead.")
                 m1, m2, m3, m4 = st.columns(4)
                 m1.metric("Net GEX",
                           f"${float(_last['net_gex_m']):+.0f}M/pt")
@@ -1920,8 +1920,8 @@ def _tab_gex():
         m4.metric("γflip",
                   f"{g['zero_gamma']:.0f}" if g["zero_gamma"] else "—")
         if g.get("as_of"):
-            st.info(f"Live chain unavailable — showing the latest daily "
-                    f"archive snapshot (as of {g['as_of']} close).")
+            st.info(f"Live chain unavailable — showing the latest "
+                    f"archive snapshot (as of {g['as_of']}).")
         st.plotly_chart(G.gex_chart(g, f"{name} — net GEX by strike "
                                       f"({', '.join(g['expiries'])})"),
                         width="stretch")
