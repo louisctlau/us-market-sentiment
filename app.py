@@ -232,7 +232,19 @@ def load_gex_history():
                 os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "data", "options_history.csv")):
         try:
-            df = pd.read_csv(src, parse_dates=["date"])
+            if src.startswith("http"):
+                # Bounded (2026-12-04): pd.read_csv on a URL has no
+                # timeout, so a stalled GitHub raw fetch could hang this
+                # tab the way an unbounded Yahoo fetch once hung Fed Watch.
+                import urllib.request
+                req = urllib.request.Request(
+                    src, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    import io
+                    df = pd.read_csv(io.BytesIO(resp.read()),
+                                     parse_dates=["date"])
+            else:
+                df = pd.read_csv(src, parse_dates=["date"])
             if df is not None and not df.empty and need.issubset(set(df.columns)):
                 break
             df = None
@@ -252,6 +264,23 @@ def load_gex_history():
 def load_fedwatch():
     # Failures raise instead of being returned (see load_gex note above).
     return F.fedwatch()
+
+
+@st.cache_data(ttl=900)
+def load_fedwatch_with_fallback():
+    """Live Fed Watch, falling back to the last good snapshot (written by
+    the daily snapshot cron) when Yahoo fails — the tab must never sit
+    blank the way it did on 2026-12-04, when a tarpitted ZQ fetch left
+    the charts unrendered for minutes with no warning. Returns
+    (fw_dict, as_of_label_or_None)."""
+    try:
+        return F.fedwatch(), None
+    except Exception:
+        last = F.read_fedwatch_last_good()
+        if last is None:
+            raise RuntimeError(
+                "live ZQ fetch failed and no snapshot on file")
+        return last, last.get("as_of")
 
 
 @st.cache_data(ttl=3600)
@@ -1951,11 +1980,14 @@ def _tab_fed_watch():
                "stripped from 30-day Fed Funds futures (CME ZQ).")
     st.markdown(f"**Last FOMC decision:** {F.last_decision_text()}")
     try:
-        fw = load_fedwatch()
+        fw, fw_as_of = load_fedwatch_with_fallback()
     except Exception as e:
         st.warning(f"Fed Watch unavailable: {e}")
         fw = None
     if fw:
+        if fw_as_of:
+            st.info(f"Live ZQ futures unavailable — showing the last good "
+                    f"snapshot (as of {fw_as_of}).")
         lo, hi = fw["target_range"]
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Effective fed funds rate",

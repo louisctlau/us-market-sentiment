@@ -17,15 +17,18 @@ from __future__ import annotations
 
 import calendar as _calendar
 import io
+import json
 import math
+import os
 import time
 import urllib.request
 from datetime import date, datetime, timezone
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import yfinance as yf
-import numpy as np
 
 # (decision date, ZQ contract Yahoo ticker). Verified vs federalreserve.gov
 # 2026 FOMC calendar: Oct 27-28, Dec 8-9; 2027: Jan 26-27.
@@ -51,6 +54,17 @@ LAST_DECISION = {
     "note": "first hike since Jul 2023",
     "sep_median_dot": 4.1,  # September SEP median year-end fed funds rate
 }
+
+
+class _TimeoutSession(requests.Session):
+    """requests session with a per-request timeout. yfinance passes no
+    timeout of its own, so a tarpitted Yahoo request can hang a tab
+    indefinitely; every Yahoo call through this session is capped.
+    Same pattern as src/gex.py."""
+
+    def request(self, *args, **kwargs):
+        kwargs.setdefault("timeout", 15)
+        return super().request(*args, **kwargs)
 
 
 def last_decision_text() -> str:
@@ -131,10 +145,39 @@ def _fetch_dff() -> tuple[float, date]:
 
 
 def _fetch_zq(ticker: str) -> float:
-    h = yf.Ticker(ticker).history(period="5d", auto_adjust=False)
-    if h.empty:
-        raise RuntimeError(f"no ZQ data for {ticker}")
-    return float(h["Close"].iloc[-1])
+    # Bounded (2026-12-04): a bare yf.Ticker(...).history() passes no
+    # timeout of its own, so a tarpitted Yahoo request hung the whole
+    # Fed Watch tab (and the main script's fed sleeve) for minutes with
+    # no charts and no warning. Same _TimeoutSession pattern as gex.py.
+    # Second transport: yfinance's session is the one Yahoo rate-limits
+    # (HTTP 429) while the chart API with chrome impersonation answers —
+    # the same two-transport pattern as _fetch_fred_series_once.
+    last_exc: Exception | None = None
+    try:
+        h = yf.Ticker(ticker, session=_TimeoutSession()).history(
+            period="5d", auto_adjust=False)
+        if h.empty:
+            raise RuntimeError(f"no ZQ data for {ticker}")
+        return float(h["Close"].iloc[-1])
+    except Exception as e:  # noqa: BLE001 - fall through to chart API
+        last_exc = e
+    try:
+        from curl_cffi import requests as _rq
+        r = _rq.get(
+            f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}"
+            "?range=5d&interval=1d",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=20, impersonate="chrome")
+        r.raise_for_status()
+        closes = (r.json()["chart"]["result"][0]["indicators"]["quote"][0]
+                  ["close"])
+        closes = [c for c in closes if c is not None]
+        if not closes:
+            raise RuntimeError(f"no ZQ data for {ticker}")
+        return float(closes[-1])
+    except Exception as e:  # noqa: BLE001 - both transports failed
+        last_exc = e
+    raise RuntimeError(f"no ZQ data for {ticker}: {last_exc}")
 
 
 def _split_buckets(move_bp: float) -> dict[int, float]:
@@ -152,7 +195,12 @@ def _split_buckets(move_bp: float) -> dict[int, float]:
 
 
 def fedwatch() -> dict:
-    """Compute futures-implied rate probabilities for upcoming FOMC meetings."""
+    """Compute futures-implied rate probabilities for upcoming FOMC meetings.
+
+    Bounded (2026-12-04): the whole call has a 60s deadline so a slow
+    Yahoo day fails fast instead of hanging the tab (and the main script's
+    fed sleeve) with no charts and no warning."""
+    deadline = time.monotonic() + 60
     eff_rate, eff_date = _fetch_dff()
     today = datetime.now(timezone.utc).date()
 
@@ -161,6 +209,8 @@ def fedwatch() -> dict:
     for decision, ticker in MEETINGS:
         if decision <= today:
             continue
+        if time.monotonic() > deadline:
+            raise RuntimeError("fedwatch timed out (60s deadline)")
         price = _fetch_zq(ticker)
         implied = 100.0 - price  # avg effective rate over contract month
         n_days = _calendar.monthrange(decision.year, decision.month)[1]
@@ -190,6 +240,73 @@ def fedwatch() -> dict:
         "target_range": TARGET_RANGE,
         "meetings": meetings,
     }
+
+
+# --- last-good snapshot -------------------------------------------------
+# The daily snapshot cron writes data/fedwatch_last.json; the tab falls back
+# to it when the live ZQ fetch fails, so the charts are never blank on a bad
+# Yahoo day (same pattern as the GEX archive fallback).
+
+FEDWATCH_LAST_RAW_URL = (
+    "https://raw.githubusercontent.com/louisctlau/us-market-sentiment/"
+    "main/data/fedwatch_last.json"
+)
+
+
+def fedwatch_to_json(m: dict, as_of: str) -> dict:
+    """Serialize a fedwatch() result for data/fedwatch_last.json."""
+    return {
+        "as_of": as_of,
+        "effective_rate": m["effective_rate"],
+        "effective_date": m["effective_date"].isoformat(),
+        "target_range": list(m["target_range"]),
+        "meetings": [
+            {**mtg, "date": mtg["date"].isoformat(),
+             "buckets": {str(k): v for k, v in mtg["buckets"].items()}}
+            for mtg in m["meetings"]
+        ],
+    }
+
+
+def fedwatch_from_json(d: dict) -> dict:
+    """Restore a fedwatch() result from fedwatch_to_json output. days_away
+    is recomputed against today so a stale snapshot still counts down."""
+    today = datetime.now(timezone.utc).date()
+    meetings = []
+    for mtg in d["meetings"]:
+        m = dict(mtg)
+        m["date"] = date.fromisoformat(mtg["date"])
+        m["days_away"] = (m["date"] - today).days
+        m["buckets"] = {int(k): v for k, v in mtg["buckets"].items()}
+        meetings.append(m)
+    return {
+        "as_of": d.get("as_of"),
+        "effective_rate": d["effective_rate"],
+        "effective_date": date.fromisoformat(d["effective_date"]),
+        "target_range": tuple(d["target_range"]),
+        "meetings": meetings,
+    }
+
+
+def read_fedwatch_last_good() -> dict | None:
+    """Last good fedwatch snapshot (GitHub raw first, local copy second).
+    Returns None when neither is readable."""
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "..", "data", "fedwatch_last.json")
+    for src in (FEDWATCH_LAST_RAW_URL, local):
+        try:
+            if src.startswith("http"):
+                req = urllib.request.Request(
+                    src, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw = resp.read()
+            else:
+                with open(src, "rb") as f:
+                    raw = f.read()
+            return fedwatch_from_json(json.loads(raw))
+        except Exception:
+            continue
+    return None
 
 
 def _bucket_line(buckets: dict[int, float]) -> str:
@@ -249,7 +366,8 @@ def fedwatch_history(days: int = 90) -> dict[date, pd.DataFrame]:
     # Align all contract histories on a common trading-day index.
     prices = {}
     for _, ticker in upcoming:
-        h = yf.Ticker(ticker).history(period=f"{days + 15}d", auto_adjust=False)
+        h = yf.Ticker(ticker, session=_TimeoutSession()).history(
+            period=f"{days + 15}d", auto_adjust=False)
         if h.empty:
             raise RuntimeError(f"no ZQ history for {ticker}")
         h.index = h.index.tz_localize(None).normalize()

@@ -52,6 +52,7 @@ from src.vix_futures import fetch_vix_futures_curve  # noqa: E402
 
 ET = ZoneInfo("America/Toronto")
 HISTORY_PATH = os.path.join(ROOT, "data", "history.json")
+FEDWATCH_LAST_PATH = os.path.join(ROOT, "data", "fedwatch_last.json")
 PUSH_SCRIPT = os.path.expanduser("~/workspace/gh_push_usms.py")
 CHAIN_TICKERS = {"NVDA", "AMD", "MU", "AAPL", "META", "GOOG", "GOOGL"}
 FREDGRAPH = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={}"
@@ -202,8 +203,10 @@ def main() -> int:
             spy_gex = G.gex_from_archive("SPY")
         except Exception:
             spy_gex = None
+    fw_full = None
     try:
-        fed = S.fed_stance(F.fedwatch()["meetings"])
+        fw_full = F.fedwatch()
+        fed = S.fed_stance(fw_full["meetings"])
     except Exception:
         fed = None
 
@@ -254,6 +257,17 @@ def main() -> int:
     with open(tmp, "w") as f:
         json.dump(data, f, separators=(",", ":"))
     os.replace(tmp, HISTORY_PATH)
+
+    # Last-good Fed Watch snapshot for the tab's fallback: refreshed every
+    # evening the snapshot runs, so a bad Yahoo day still shows charts
+    # (labelled with the snapshot time) instead of a blank tab.
+    if fw_full is not None:
+        try:
+            as_of = datetime.now(ET).strftime("%b %d, %Y · %I:%M %p ET")
+            with open(FEDWATCH_LAST_PATH, "w") as f:
+                json.dump(F.fedwatch_to_json(fw_full, as_of), f)
+        except Exception as e:  # noqa: BLE001 - history record already saved
+            print(f"NOTE fedwatch snapshot not written: {e}")
 
     alerts = []
     c = record["composite"]
