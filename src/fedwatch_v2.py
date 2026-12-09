@@ -32,11 +32,28 @@ import yfinance as yf
 
 # (decision date, ZQ contract Yahoo ticker). Verified vs federalreserve.gov
 # 2026 FOMC calendar: Oct 27-28, Dec 8-9; 2027: Jan 26-27.
+# Decision days (second day of each two-day meeting). 2027 dates per the
+# Fed's revised tentative schedule, Nov 12, 2026 — note the Oct 26-27
+# meeting is a monetary-policy strategy session with NO rate decision,
+# so it is deliberately absent here, and there is no December 2027
+# meeting. ZQ tickers use CME month codes (F Jan, H Mar, J Apr, M Jun,
+# N Jul, U Sep, X Nov).
 MEETINGS = [
     (date(2026, 10, 28), "ZQV26.CBT"),
     (date(2026, 12, 9), "ZQZ26.CBT"),
     (date(2027, 1, 27), "ZQF27.CBT"),
+    (date(2027, 3, 17), "ZQH27.CBT"),
+    (date(2027, 4, 28), "ZQJ27.CBT"),
+    (date(2027, 6, 9), "ZQM27.CBT"),
+    (date(2027, 7, 28), "ZQN27.CBT"),
+    (date(2027, 9, 15), "ZQU27.CBT"),
+    (date(2027, 11, 17), "ZQX27.CBT"),
 ]
+
+# How many upcoming decisions the tab shows. The original design (Sep 2026)
+# showed the next three; the list above carries the full schedule so the
+# window rolls forward on its own instead of going stale after Jan 27.
+N_UPCOMING = 3
 
 DFF_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFF"
 DGS10_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"
@@ -241,14 +258,14 @@ def fedwatch() -> dict:
 
     meetings = []
     r_prev = eff_rate
-    for decision, ticker in MEETINGS:
-        # Keep a meeting listed on its decision day itself: the decision
-        # lands at 14:00 ET, and dropping it at midnight UTC breaks the
-        # chain — the next meeting then strips against the pre-decision
-        # rate and reads a wild move (Dec 9, 2026: Jan 27 read +174bp
-        # instead of +20bp). Drop it only once the day has passed.
-        if decision < today:
-            continue
+    # Next N_UPCOMING decisions, including one on its decision day itself:
+    # the decision lands at 14:00 ET, and dropping it at midnight UTC
+    # breaks the chain — the next meeting then strips against the
+    # pre-decision rate and reads a wild move (Dec 9, 2026: Jan 27 read
+    # +174bp instead of +20bp). Drop a meeting only once its day has
+    # passed; the window then rolls forward on its own.
+    upcoming = [(d, t) for d, t in MEETINGS if d >= today][:N_UPCOMING]
+    for decision, ticker in upcoming:
         if time.monotonic() > deadline:
             raise RuntimeError("fedwatch timed out (60s deadline)")
         price = _fetch_zq(ticker)
@@ -401,8 +418,10 @@ def fedwatch_history(days: int = 90) -> dict[date, pd.DataFrame]:
     today = datetime.now(timezone.utc).date()
     # Keep a meeting listed on its decision day itself (same reason as
     # fedwatch(): dropping it at midnight UTC breaks the chain and drops
-    # its history chart on the day it matters most).
-    upcoming = [(d, t) for d, t in MEETINGS if d >= today]
+    # its history chart on the day it matters most). Show the same
+    # next-N_UPCOMING window as fedwatch() so every charted meeting has
+    # a history chart.
+    upcoming = [(d, t) for d, t in MEETINGS if d >= today][:N_UPCOMING]
     if not upcoming:
         raise RuntimeError("no upcoming FOMC meetings in schedule")
 
