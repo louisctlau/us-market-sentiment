@@ -58,18 +58,18 @@ N_UPCOMING = 3
 DFF_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFF"
 DGS10_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"
 
-# Target range set 2026-09-16 (25bp hike to 3.75-4.00%). Shown for context;
+# Target range set 2026-12-09 (25bp hike to 4.00-4.25%). Shown for context;
 # probabilities are derived from futures, not this constant.
-TARGET_RANGE = (3.75, 4.00)
+TARGET_RANGE = (4.00, 4.25)
 
 # Last FOMC decision, shown as a context line on the tab.
 # Update after each meeting alongside TARGET_RANGE and MEETINGS.
 LAST_DECISION = {
-    "date": date(2026, 9, 16),
+    "date": date(2026, 12, 9),
     "move": "+25bp",
     "vote": "unanimous",
-    "note": "first hike since Jul 2023",
-    "sep_median_dot": 4.1,  # September SEP median year-end fed funds rate
+    "note": "second hike of 2026",
+    "sep_median_dot": 4.6,  # December SEP median year-end fed funds rate
 }
 
 
@@ -90,7 +90,7 @@ def last_decision_text() -> str:
     d = LAST_DECISION
     return (f"{d['date'].strftime('%b %d, %Y')}: {d['move']} to "
             f"{lo:.2f}\u2013{hi:.2f}% ({d['vote']} \u2014 {d['note']}). "
-            f"September SEP median year-end dot: {d['sep_median_dot']:.1f}%.")
+            f"December SEP median year-end dot: {d['sep_median_dot']:.1f}%.")
 
 
 def _fetch_fred_series_once(url: str) -> pd.DataFrame:

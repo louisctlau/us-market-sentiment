@@ -99,7 +99,7 @@ GLOSSARY: dict[str, list[str]] = {
     ],
     "Fed Watch": [
         "**Target range** — where the FOMC sets the fed funds rate "
-        "(currently 3.75–4.00%, set Sep 16, 2026).",
+        "(currently 4.00–4.25%, set Dec 9, 2026).",
         "**Implied probabilities** — odds of each rate outcome stripped "
         "from 30-day Fed Funds futures (CME ZQ).",
         "**DFF** — the effective (actually-traded) fed funds rate, daily "
