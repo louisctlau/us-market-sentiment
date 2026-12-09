@@ -14,11 +14,11 @@ from plotly.subplots import make_subplots
 
 from src import commentary_v2 as C
 from src import events as EV
-from src import fedwatch_v2 as F
+from src import fedwatch_v3 as F
 from src import fmp as FMP
 from src import fred as FR
 from src import gex as G
-from src import glossary as GL
+from src import glossary_v2 as GL
 from src import sahm as SH
 from src import sentiment_v2 as S
 from src import sentiment_attrib as SA
