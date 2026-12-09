@@ -8,7 +8,7 @@ appends one record to data/history.json (idempotent per date), maintains
 the earnings implied-move scorecard, then pushes via gh_push_usms.py.
 
 FRED inputs (DGS2 / UNRATE / BAMLH0A0HYM2) come from the keyless
-fredgraph CSV endpoint — the same trick src/fedwatch.py uses — because
+fredgraph CSV endpoint — the same trick src/fedwatch_v2.py uses — because
 no FRED_API_KEY exists in this environment. If a fredgraph fetch fails,
 that sleeve input is simply absent (the scorers degrade to neutral),
 exactly as in the app.
@@ -37,7 +37,7 @@ os.chdir(ROOT)
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from src import fedwatch as F  # noqa: E402
+from src import fedwatch_v2 as F  # noqa: E402
 from src import gex as G  # noqa: E402
 from src import sentiment_v2 as S  # noqa: E402
 from src.data import (  # noqa: E402

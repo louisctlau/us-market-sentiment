@@ -14,7 +14,7 @@ from plotly.subplots import make_subplots
 
 from src import commentary_v2 as C
 from src import events as EV
-from src import fedwatch as F
+from src import fedwatch_v2 as F
 from src import fmp as FMP
 from src import fred as FR
 from src import gex as G
