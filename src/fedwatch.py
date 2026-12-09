@@ -180,6 +180,41 @@ def _fetch_zq(ticker: str) -> float:
     raise RuntimeError(f"no ZQ data for {ticker}: {last_exc}")
 
 
+def _fetch_zq_history(ticker: str, days: int) -> pd.Series:
+    """Daily ZQ closes for the lookback window, yfinance first with the
+    Yahoo chart API (chrome impersonation) as a second transport — the
+    same two-transport pattern as _fetch_zq. History had yfinance only,
+    so a Yahoo 429 silently dropped every 90-day history chart from the
+    tab (Dec 9, 2026: live tab showed no history chart at all).
+    Returns a Series indexed by naive normalized dates."""
+    try:
+        h = yf.Ticker(ticker, session=_TimeoutSession()).history(
+            period=f"{days + 15}d", auto_adjust=False)
+        if not h.empty:
+            h.index = h.index.tz_localize(None).normalize()
+            return h["Close"]
+    except Exception:
+        pass
+    from curl_cffi import requests as _rq
+    import datetime as _dt
+    end = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=1)
+    start = end - _dt.timedelta(days=days + 30)
+    r = _rq.get(
+        f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}"
+        f"?period1={int(start.timestamp())}"
+        f"&period2={int(end.timestamp())}&interval=1d",
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=20, impersonate="chrome")
+    r.raise_for_status()
+    result = r.json()["chart"]["result"][0]
+    closes = result["indicators"]["quote"][0]["close"]
+    idx = pd.to_datetime(result["timestamp"], unit="s").normalize()
+    s = pd.Series(closes, index=idx).dropna()
+    if s.empty:
+        raise RuntimeError(f"no ZQ history for {ticker}")
+    return s
+
+
 def _split_buckets(move_bp: float) -> dict[int, float]:
     """Split an expected move (bp) across adjacent 25bp buckets."""
     x = move_bp / 25.0
@@ -207,7 +242,12 @@ def fedwatch() -> dict:
     meetings = []
     r_prev = eff_rate
     for decision, ticker in MEETINGS:
-        if decision <= today:
+        # Keep a meeting listed on its decision day itself: the decision
+        # lands at 14:00 ET, and dropping it at midnight UTC breaks the
+        # chain — the next meeting then strips against the pre-decision
+        # rate and reads a wild move (Dec 9, 2026: Jan 27 read +174bp
+        # instead of +20bp). Drop it only once the day has passed.
+        if decision < today:
             continue
         if time.monotonic() > deadline:
             raise RuntimeError("fedwatch timed out (60s deadline)")
@@ -359,19 +399,17 @@ def fedwatch_history(days: int = 90) -> dict[date, pd.DataFrame]:
     """
     dff = _fetch_dff_df()[["DFF"]].dropna()
     today = datetime.now(timezone.utc).date()
-    upcoming = [(d, t) for d, t in MEETINGS if d > today]
+    # Keep a meeting listed on its decision day itself (same reason as
+    # fedwatch(): dropping it at midnight UTC breaks the chain and drops
+    # its history chart on the day it matters most).
+    upcoming = [(d, t) for d, t in MEETINGS if d >= today]
     if not upcoming:
         raise RuntimeError("no upcoming FOMC meetings in schedule")
 
     # Align all contract histories on a common trading-day index.
     prices = {}
     for _, ticker in upcoming:
-        h = yf.Ticker(ticker, session=_TimeoutSession()).history(
-            period=f"{days + 15}d", auto_adjust=False)
-        if h.empty:
-            raise RuntimeError(f"no ZQ history for {ticker}")
-        h.index = h.index.tz_localize(None).normalize()
-        prices[ticker] = h["Close"]
+        prices[ticker] = _fetch_zq_history(ticker, days)
     idx = sorted(set().union(*[set(s.index) for s in prices.values()]))
     idx = [d for d in idx if d.date() <= today][-days:]
     if not idx:
