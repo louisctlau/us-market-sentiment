@@ -38,7 +38,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from src import fedwatch_v3 as F  # noqa: E402
-from src import gex as G  # noqa: E402
+from src import gex_v2 as G  # noqa: E402
 from src import sentiment_v2 as S  # noqa: E402
 from src.data import (  # noqa: E402
     CROSS_ASSETS, INDICES, SECTORS, VOL_EXTRA, VOL_MACRO, fetch_all,

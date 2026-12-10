@@ -10,6 +10,10 @@ cdn-api.cboe.com behind Cloudflare bot protection, and every
 server-side fetch (urllib, curl, even a real browser) now gets a 403
 "Attention Required" page, so CBOE is fallback-only until it unblocks.
 
+2026-12-10: renamed from src/gex.py (same stale-module pattern as
+fedwatch and iv_history) so Streamlit Cloud picks up the fresh module
+after the γflip fix; old path deleted from the repo tree in this push.
+
 Dealer positioning assumption (standard): dealers are long calls / short
 puts, so
 
