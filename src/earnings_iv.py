@@ -17,7 +17,7 @@ import json
 from datetime import date, timedelta
 from urllib.request import Request, urlopen
 
-from .gex import CBOE_URL, UA, _yahoo_chain
+from .gex_v2 import CBOE_URL, UA, _yahoo_chain
 
 
 def _parse_symbol(sym: str) -> tuple[str, str, float]:
