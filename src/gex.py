@@ -287,10 +287,18 @@ def _aggregate(contracts: pd.DataFrame, spot: float,
     put_wall = (float(below["puts"].idxmin())
                 if not below.empty and (below["puts"] < 0).any() else None)
     cumsum = piv["net_gex"].cumsum()
+    # Zero gamma = the level above which cumulative GEX stays positive:
+    # the last strike where the running total is still negative. A
+    # negative→positive crossing that flips straight back is tail noise,
+    # not a regime change — and when the total is negative there is no
+    # flip at all (dealers short gamma at every strike). (Dec 10, 2026:
+    # the old first-crossing rule put NVDA's flip at $80, 37% below
+    # spot, on a $0.007M wobble against a -$52M total.)
     neg = cumsum < 0
-    flip = neg & (~neg.shift(-1, fill_value=True))
-    hits = flip[flip].index
-    zero_gamma = float(hits[0]) if len(hits) else None
+    if bool(neg.iloc[-1]) or not bool(neg.any()):
+        zero_gamma = None
+    else:
+        zero_gamma = float(neg[neg].index.max())
 
     return {"spot": spot, "expiries": expiries,
             "strikes": piv.reset_index(), "total_net": total_net,
@@ -413,21 +421,26 @@ def gex_chart(g: dict, title: str) -> go.Figure:
     # background, with the text in whichever of black/white contrasts
     # best against it (WCAG: spot blue -> white 4.8:1, put green ->
     # black 10.0:1, call red -> black 5.5:1, flip yellow -> black 12.6:1).
+    # Lines are only drawn inside the ±8% window the chart shows — a
+    # marker outside it would stretch the axis and shrink the bars
+    # (Dec 10, 2026: a flip at $80 stretched NVDA's axis in the
+    # Portfolio Lab chart and left the bottom half empty).
+    lo, hi = spot * 0.92, spot * 1.08
     fig.add_vline(x=spot, line_color="#1f77b4", line_width=2,
                   annotation_text=f"Spot {spot:.0f}",
                   annotation_position="top", annotation_yshift=0,
                   annotation_bgcolor="#1f77b4", annotation_font_color="white")
-    if g["put_wall"]:
+    if g["put_wall"] and lo <= g["put_wall"] <= hi:
         fig.add_vline(x=g["put_wall"], line_color="#2ecc71", line_dash="dash",
                       annotation_text=f"Put wall {g['put_wall']:.0f}",
                       annotation_position="top", annotation_yshift=-20,
                       annotation_bgcolor="#2ecc71", annotation_font_color="black")
-    if g["call_wall"]:
+    if g["call_wall"] and lo <= g["call_wall"] <= hi:
         fig.add_vline(x=g["call_wall"], line_color="#e74c3c", line_dash="dash",
                       annotation_text=f"Call wall {g['call_wall']:.0f}",
                       annotation_position="top", annotation_yshift=-40,
                       annotation_bgcolor="#e74c3c", annotation_font_color="black")
-    if g["zero_gamma"]:
+    if g["zero_gamma"] and lo <= g["zero_gamma"] <= hi:
         fig.add_vline(x=g["zero_gamma"], line_color="#f1c40f", line_dash="dot",
                       annotation_text=f"γflip {g['zero_gamma']:.0f}",
                       annotation_position="top", annotation_yshift=-60,
