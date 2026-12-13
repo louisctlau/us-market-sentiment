@@ -1,8 +1,8 @@
-streamlit>=1.47
-plotly>=5.24
-yfinance>=0.2.40
-pandas>=2.0
-numpy>=1.26
-requests>=2.31
-curl-cffi>=0.7  # realistic TLS fingerprint for FRED downloads (fedwatch.py)
-vaderSentiment>=3.3.2  # headline sentiment for News Risk tab (src/news.py)
+streamlit>=1.47,<2
+plotly>=5.24,<8
+yfinance>=0.2.40,<2
+pandas>=2.0,<4
+numpy>=1.26,<3
+requests>=2.31,<3
+curl-cffi>=0.7,<1  # realistic TLS fingerprint for FRED downloads (fedwatch_v4.py)
+vaderSentiment>=3.3.2,<4  # headline sentiment for News Risk tab (src/news.py)

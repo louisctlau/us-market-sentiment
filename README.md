@@ -31,7 +31,7 @@ reduce it). It is intentionally simple — a transparent heuristic, not an NLP m
 
 ## Data sources (mostly free, no API keys)
 
-- Prices/technicals/options: Yahoo Finance (`yfinance`), CBOE delayed-quotes API (GEX)
+- Prices/technicals/options: Yahoo Finance (`yfinance`; option chains ~15 min delayed, Black-Scholes gamma modelled in-house; CBOE delayed-quotes API as fallback for GEX/earnings implied moves)
 - Headlines: Google News RSS + CNBC RSS
 - Economic calendar: ForexFactory weekly JSON feed
 - Earnings: Nasdaq public calendar API

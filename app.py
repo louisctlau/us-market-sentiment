@@ -6,6 +6,7 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
+import hashlib
 import os
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -14,9 +15,8 @@ from zoneinfo import ZoneInfo
 from plotly.subplots import make_subplots
 
 from src import commentary_v2 as C
-from src import events_v2 as EV
-from src import fedwatch_v3 as F
-from src import fmp as FMP
+from src import events_v3 as EV
+from src import fedwatch_v4 as F
 from src import fred as FR
 from src import gex_v2 as G
 from src import glossary_v2 as GL
@@ -352,10 +352,14 @@ def load_gex_history():
     """Trailing GEX snapshots. The daily options-chain archive job rebuilds
     data/options_history.csv in the asset-mix-dashboard repo and pushes it;
     this reads the fresh copy from the raw GitHub URL, falling back to the
-    local copy. Returns None when unavailable or with no SPY rows — the tab
-    shows a friendly 'collecting' note instead of an error."""
+    bundled local copy. Returns (df, source_label), or (None, None) when
+    unavailable or with no SPY rows — the tab shows a friendly
+    'collecting' note instead of an error. The label names which copy
+    served and its latest snapshot date, so the stale bundled fallback
+    (Oct 2026) can never pass as the current archive."""
     need = {"date", "ticker", "net_gex_m", "gamma_flip", "spot"}
     df = None
+    source = None
     for src in ("https://raw.githubusercontent.com/louisctlau/"
                 "asset-mix-dashboard/main/data/options_history.csv",
                 os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -375,18 +379,23 @@ def load_gex_history():
             else:
                 df = pd.read_csv(src, parse_dates=["date"])
             if df is not None and not df.empty and need.issubset(set(df.columns)):
+                source = ("GitHub archive" if src.startswith("http")
+                          else "bundled local fallback — GitHub archive "
+                               "unavailable")
                 break
             df = None
         except Exception:
             df = None
     if df is None or df.empty:
-        return None
+        return None, None
     df = df[df["ticker"] == "SPY"].sort_values("date")
     if df.empty:
-        return None
+        return None, None
     df = df.copy()
     df["flip_dist"] = df["spot"] - df["gamma_flip"]
-    return df
+    label = (f"data/options_history.csv ({source}; latest snapshot "
+             f"{df['date'].max():%b %d, %Y})")
+    return df, label
 
 
 @st.cache_data(ttl=900)
@@ -489,7 +498,8 @@ def load_history(mtime=None):
 
 @st.cache_data(ttl=3600)
 def load_implied(ticker: str, edate: str, time_hint: str):
-    # Options-implied earnings move from the live CBOE chain; None on any
+    # Options-implied earnings move from the live Yahoo chain
+    # (CBOE fallback); None on any
     # failure so one bad chain can't break the Earnings tab.
     try:
         return EIV.implied_move(ticker, edate, time_hint)
@@ -504,24 +514,6 @@ def load_nfci():
         return FR.get_series("NFCI", observation_start="2020-01-01")
     except Exception:
         return None
-
-
-# Revenue columns are hidden until a viable free source is available.
-# FMP's free tier covers only a handful of names per week and its
-# analyst-estimates endpoint is paid-only (verified 2026-10-02).
-SHOW_REVENUE_COLUMNS = False
-
-
-@st.cache_data(ttl=3600)
-def load_revenues(from_ds: str, to_ds: str):
-    """FMP revenue estimates/actuals for a date range. ({data}, err)."""
-    key = FMP.api_key()
-    if not key:
-        return {}, None
-    try:
-        return FMP.fetch_revenues(from_ds, to_ds, key), None
-    except Exception as e:
-        return {}, str(e)
 
 
 @st.cache_data(ttl=21600)
@@ -594,10 +586,26 @@ def line_chart(df: pd.DataFrame, title: str, extra: dict | None = None) -> go.Fi
 # from the bundle right after the call.
 def _cut(df, n):
     """Truncate a frame by n trailing rows (lagged score recomputation).
-    Returns the full frame when there isn't enough history to lag."""
+    Returns the full frame when there isn't enough history to lag.
+    Price frames only — FRED series go through _cut_fred(), because
+    row-lagging a monthly series (UNRATE) by n rows lags it n MONTHS."""
     if n and df is not None and not df.empty and len(df) > n + 20:
         return df.iloc[:-n]
     return df
+
+
+def _cut_fred(df, cutoff):
+    """Truncate a FRED frame to observations dated on/before `cutoff`
+    (the trading date n sessions ago), so past-day composites lag FRED
+    inputs by the same date as prices whatever their frequency — daily
+    DGS2/OAS and monthly UNRATE alike. Returns the frame unchanged when
+    there is no cutoff (n=0: today scores the latest print)."""
+    if cutoff is None or df is None or df.empty:
+        return df
+    idx = df.index
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    return df[idx <= cutoff]
 
 
 def build_components(n=0, gex=None, fed=None, news_meter=None):
@@ -617,10 +625,23 @@ def build_components(n=0, gex=None, fed=None, news_meter=None):
                if not rsp.empty and not spx.empty else None)
     hyg_n = _cut(cr5y["High-Yield (HYG)"], n)
     lqd_n = _cut(cr5y["Inv-Grade (LQD)"], n)
-    oas = (_cut(sfred["BAMLH0A0HYM2"], n)["value"]
+    # FRED inputs lag by DATE, anchored on the S&P 500 trading calendar:
+    # n sessions ago is spx.index[-1-n], and every FRED series keeps only
+    # observations dated on/before that day. (Row-lagging UNRATE by 21
+    # rows put the 22-day trail's oldest Macro read ~21 months stale.)
+    _spx_full = idx["S&P 500"]
+    _fred_cutoff = None
+    if n and not _spx_full.empty and len(_spx_full) > n:
+        _anchor = _spx_full.index[-1 - n]
+        _fred_cutoff = (pd.Timestamp(_anchor).tz_localize(None)
+                        if getattr(_anchor, "tzinfo", None) is not None
+                        else pd.Timestamp(_anchor))
+    oas = (_cut_fred(sfred["BAMLH0A0HYM2"], _fred_cutoff)["value"]
            if "BAMLH0A0HYM2" in sfred else None)
-    dgs2 = _cut(sfred["DGS2"], n)["value"] if "DGS2" in sfred else None
-    unrate = _cut(sfred["UNRATE"], n)["value"] if "UNRATE" in sfred else None
+    dgs2 = (_cut_fred(sfred["DGS2"], _fred_cutoff)["value"]
+            if "DGS2" in sfred else None)
+    unrate = (_cut_fred(sfred["UNRATE"], _fred_cutoff)["value"]
+              if "UNRATE" in sfred else None)
     return {
         "Trend": S.trend_score(snaps, breadth),
         "Momentum": S.momentum_score(snaps),
@@ -646,19 +667,90 @@ def _history_mtime():
         return None
 
 
-def _data_key(data_ts, idx, vm):
-    """Short fingerprint of the price inputs build_components() reads:
-    the load timestamp plus the S&P 500 / VIX latest closes. Passed as the
-    `data_key` arg of composite_history() so its cached trail recomputes
-    when the underlying prices change."""
-    spx = idx.get("S&P 500")
-    vix = vm.get("VIX")
-    spx_txt = (f"{spx.index[-1].date().isoformat()}|"
-               f"{float(spx['close'].iloc[-1]):.2f}"
-               if spx is not None and not spx.empty else "")
-    vix_txt = (f"{float(vix['close'].iloc[-1]):.2f}"
-               if vix is not None and not vix.empty else "")
-    return f"{data_ts.isoformat()}|{spx_txt}|{vix_txt}"
+def _frame_fingerprint(df) -> str:
+    """Cheap content fingerprint of a frame build_components() reads:
+    length, date span, and a hash of its values. Two loads of the same
+    bars fingerprint identically, so caches keyed on it survive a refetch
+    that changed nothing; any revised bar busts the key."""
+    if df is None or df.empty:
+        return "empty"
+    try:
+        h = int(pd.util.hash_pandas_object(df, index=True).sum())
+    except Exception:
+        h = 0
+    return f"{len(df)}|{df.index[0]}|{df.index[-1]}|{h}"
+
+
+def _data_key(groups) -> str:
+    """Fingerprint of every trailing input build_components() reads
+    (price groups + FRED score series + 5y credit frames). Keyed on
+    content, not the load timestamp: the old timestamp key busted
+    composite_history()'s cache on every 15-min price reload even when
+    the bars were identical, recomputing 22 build_components() calls
+    per fragment tick. Passed as composite_history()'s `data_key` and
+    as the base of the score-bundle key below."""
+    parts = []
+    for group in groups:
+        for name in sorted(group):
+            parts.append(f"{name}={_frame_fingerprint(group[name])}")
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:24]
+
+
+def _score_key(data_key, failed, vx_fut, vx_fut_asof, headline_meter,
+               has_headlines, spy_gex, fed) -> str:
+    """data_key plus the today-only score inputs (VX futures curve,
+    headline meter, SPY GEX, Fed stance), which refresh on their own
+    TTLs — the cached score bundle must bust when any of them moves,
+    not just when prices do."""
+    gex_txt = ""
+    if spy_gex:
+        gex_txt = (f"{spy_gex.get('zero_gamma')}|{spy_gex.get('spot')}|"
+                   f"{spy_gex.get('total_net')}|{spy_gex.get('as_of')}")
+    fed_txt = ""
+    if fed:
+        fed_txt = (f"{fed.get('p_cut')}|{fed.get('p_hold')}|"
+                   f"{fed.get('p_hike')}|{fed.get('date')}")
+    raw = "|".join([
+        data_key, ",".join(failed), _frame_fingerprint(vx_fut),
+        str(vx_fut_asof), f"{headline_meter:.4f}", str(has_headlines),
+        gex_txt, fed_txt,
+    ])
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _computed_score_bundle(score_key: str) -> dict:
+    """The pure score math, cached on the input fingerprint.
+
+    load_dashboard_state() runs at the top of every tab fragment on a
+    300s timer; without this, each tick recomputed build_components()
+    three times (today + 2 past days) plus fear/rotation/snapshots in
+    every fragment, even for tabs nobody is viewing. Keyed on
+    _score_key(), one data vintage costs one computation however many
+    fragments re-run; ↻ Refresh clears cache_data, so manual refresh
+    semantics are unchanged. Reads the module-level data globals
+    load_dashboard_state() just refreshed (the existing pattern — the
+    cross-session globals race is a known, separate item)."""
+    components = build_components(
+        0, gex=spy_gex, fed=fed,
+        news_meter=headline_meter if headlines else None)
+    score_today, breakdown = S.composite(components)
+    # Headline is the 3-day average — one volatile session can't swing it
+    # 10+ points. Keep the full past-day component sets: the briefing card
+    # needs the sleeve deltas, not just the headline scores.
+    past_comps = [build_components(n) for n in (1, 2)]
+    past = [S.composite(c)[0] for c in past_comps]
+    score = float(np.mean([score_today, *past]))
+    fear, fear_detail = S.fear_context(vm["VIX"], idx["S&P 500"])
+    rot, rot_detail = S.risk_off_rotation(rot_data)
+    snaps = {n: technical_snapshot(df) for n, df in idx.items()
+             if not df.empty}
+    return {
+        "components": components, "score_today": score_today,
+        "breakdown": breakdown, "past_comps": past_comps, "score": score,
+        "fear": fear, "fear_detail": fear_detail,
+        "rot": rot, "rot_detail": rot_detail, "snaps": snaps,
+    }
 
 
 def load_dashboard_state():
@@ -670,7 +762,8 @@ def load_dashboard_state():
     first run's numbers forever. The individual loaders are @st.cache_data,
     so a re-run is cheap (cache hits) until a TTL expires or a cache key
     (history mtime, price fingerprint) changes; the pure score math is
-    recomputed from whatever the loaders return.
+    cached on the input fingerprint (_computed_score_bundle), so a tick
+    costs one computation per data vintage across all fragments.
 
     Also refreshes the module-level data globals build_components() reads,
     so composite_history() recomputes from fresh prices when its data_key
@@ -709,20 +802,20 @@ def load_dashboard_state():
         fed = S.fed_stance(load_fedwatch()["meetings"])
     except Exception:
         fed = None
-    components = build_components(0, gex=spy_gex, fed=fed,
-                                  news_meter=headline_meter if headlines else None)
-    score_today, breakdown = S.composite(components)
-    # Headline is the 3-day average — one volatile session can't swing it
-    # 10+ points. Keep the full past-day component sets: the briefing card
-    # needs the sleeve deltas, not just the headline scores.
-    past_comps = [build_components(n) for n in (1, 2)]
-    past = [S.composite(c)[0] for c in past_comps]
-    score = float(np.mean([score_today, *past]))
-    fear, fear_detail = S.fear_context(vm["VIX"], idx["S&P 500"])
-    rot, rot_detail = S.risk_off_rotation(rot_data)
-    snaps = {n: technical_snapshot(df) for n, df in idx.items() if not df.empty}
     failed = sorted({name for group in (idx, vm, vx, sec, xa, br, cr5y)
                      for name, df in group.items() if df.empty})
+    data_key = _data_key((idx, vm, vx, sec, br, cr5y, sfred))
+    _computed = _computed_score_bundle(_score_key(
+        data_key, failed, vx_fut, vx_fut_asof, headline_meter,
+        bool(headlines), spy_gex, fed))
+    components = _computed["components"]
+    score_today = _computed["score_today"]
+    breakdown = _computed["breakdown"]
+    past_comps = _computed["past_comps"]
+    score = _computed["score"]
+    fear, fear_detail = _computed["fear"], _computed["fear_detail"]
+    rot, rot_detail = _computed["rot"], _computed["rot_detail"]
+    snaps = _computed["snaps"]
     # Honest dating: the stamp names the latest bar actually in the
     # bundle plus when it was fetched — daily bars on a weekend (or
     # after a partial fetch) no longer wear today's date as "as of".
@@ -749,7 +842,7 @@ def load_dashboard_state():
         "rot": rot, "rot_detail": rot_detail, "snaps": snaps,
         "today": _toronto_today(),
         "history_mtime": _history_mtime(),
-        "data_key": _data_key(data_ts, idx, vm),
+        "data_key": data_key,
         "bars_through": bars_through,
         "asof": asof,
     }
@@ -834,6 +927,11 @@ def composite_history(days: int = 22, data_key=None):
 # button still clears every cache and does a full rerun, exactly as before.
 FRAGMENT_RUN_EVERY_S = 300
 
+# One shared Plotly config for every chart: the modebar toolbar overlapped
+# long chart titles (known cosmetic nit), and no chart here needs it —
+# hover/zoom still work without the toolbar buttons.
+PLOTLY_CONFIG = {"displayModeBar": False}
+
 tabs = st.tabs(["Overview", "Indices", "Volatility", "Macro",
                 "Sector Rotation", "News Risk", "Economic Calendar", "Earnings",
                 "GEX", "Fed Watch"])
@@ -901,7 +999,7 @@ def _tab_overview():
 
     c1, c2 = st.columns([1, 2])
     with c1:
-        st.plotly_chart(gauge(score, "Composite Sentiment"), width="stretch")
+        st.plotly_chart(gauge(score, "Composite Sentiment"), width="stretch", config=PLOTLY_CONFIG)
         reg = S.regime(score)
         color = {"Risk-On": "green", "Neutral": "gray", "Risk-Off": "orange",
                  "Extreme Fear": "red"}[reg]
@@ -917,7 +1015,7 @@ def _tab_overview():
                            margin=dict(t=30, b=10, l=10, r=10),
                            yaxis=dict(range=[0, 100]), xaxis_title="",
                            yaxis_title="")
-        st.plotly_chart(sfig, width="stretch")
+        st.plotly_chart(sfig, width="stretch", config=PLOTLY_CONFIG)
         st.caption("Verticals: FOMC decisions (gray dash) · CPI releases "
                    "(light dot).")
         _hist_df = pd.DataFrame({"date": hdates, "composite": hist})
@@ -926,7 +1024,7 @@ def _tab_overview():
                            "composite_history.csv", "text/csv",
                            key="dl_composite_hist")
         st.plotly_chart(SA.attribution_figure(breakdown, S.WEIGHTS),
-                        width="stretch")
+                        width="stretch", config=PLOTLY_CONFIG)
         _yd = SA.sleeve_deltas(components, _prior_comps)
         if _yd:
             _rows = sorted(_yd.items(), key=lambda kv: kv[1])
@@ -1014,7 +1112,7 @@ def _tab_overview():
                                 height=260, margin=dict(t=40, b=10, l=10, r=10),
                                 yaxis=dict(range=[0, 100]),
                                 xaxis_title="", yaxis_title="")
-            st.plotly_chart(_hfig, width="stretch")
+            st.plotly_chart(_hfig, width="stretch", config=PLOTLY_CONFIG)
         _ext = H.extremes(_recs)
         if _ext:
             _erows = [{"Date": e["date"],
@@ -1086,7 +1184,7 @@ def _tab_overview():
             fig = line_chart(df, f"{label} — past year",
                              extra={"50-day avg": ma50})
             fig.update_layout(height=240, margin=dict(t=35, b=10))
-            st.plotly_chart(fig, width="stretch")
+            st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
     with mcols[2]:
         # Displayed 10Y = FRED DGS10 official close via the shared accessor
         # (load_ten_year) — the same value Fed Watch and Macro show. The
@@ -1104,17 +1202,17 @@ def _tab_overview():
                               extra={"50-day avg":
                                      _y10["close"].rolling(50).mean()})
             _fig.update_layout(height=240, margin=dict(t=35, b=10))
-            st.plotly_chart(_fig, width="stretch")
+            st.plotly_chart(_fig, width="stretch", config=PLOTLY_CONFIG)
 
     st.subheader("Fear context & rotation")
     f1, f2 = st.columns(2)
     with f1:
         st.plotly_chart(gauge(fear, "Fear Context (VIX/SPX)", invert=True),
-                        width="stretch")
+                        width="stretch", config=PLOTLY_CONFIG)
         st.caption(f"{fear_detail} — market volatility, not news.")
     with f2:
         st.plotly_chart(gauge(rot, "Risk-Off Rotation", invert=True),
-                        width="stretch")
+                        width="stretch", config=PLOTLY_CONFIG)
         st.caption(f"{rot_detail} — growth vs safe-haven day move.")
 
     st.subheader("Cross-asset context")
@@ -1165,7 +1263,7 @@ def _tab_indices():
                 df.tail(252), f"{name} — 1 year",
                 {"SMA 50": sma(df["close"], 50).tail(252),
                  "SMA 200": sma(df["close"], 200).tail(252)}),
-                width="stretch")
+                width="stretch", config=PLOTLY_CONFIG)
         with c2:
             def fmt(x, suffix=""):
                 return "—" if x is None else f"{x:,.2f}{suffix}"
@@ -1225,7 +1323,7 @@ def _tab_volatility():
     if not vm["VIX"].empty:
         st.plotly_chart(line_chart(vm["VIX"].tail(252), "VIX — 1 year",
                                    {"SMA 50": sma(vm["VIX"]["close"], 50).tail(252)}),
-                        width="stretch")
+                        width="stretch", config=PLOTLY_CONFIG)
         vix = float(vm["VIX"]["close"].iloc[-1])
         st.write(f"**VIX {vix:.1f}** — " +
                  ("complacent (<15)" if vix < 15 else
@@ -1235,7 +1333,7 @@ def _tab_volatility():
     if not vx["VVIX"].empty:
         st.plotly_chart(line_chart(vx["VVIX"].tail(252), "VVIX — volatility of VIX, 1 year",
                                    {"SMA 50": sma(vx["VVIX"]["close"], 50).tail(252)}),
-                        width="stretch")
+                        width="stretch", config=PLOTLY_CONFIG)
         vv = float(vx["VVIX"]["close"].iloc[-1])
         st.write(f"**VVIX {vv:.0f}** — " +
                  ("elevated (>120): heavy demand for volatility protection" if vv > 120 else
@@ -1245,7 +1343,7 @@ def _tab_volatility():
     if not vx["SKEW"].empty:
         st.plotly_chart(line_chart(vx["SKEW"].tail(252), "SKEW — tail-risk pricing, 1 year",
                                    {"SMA 50": sma(vx["SKEW"]["close"], 50).tail(252)}),
-                        width="stretch")
+                        width="stretch", config=PLOTLY_CONFIG)
         sk = float(vx["SKEW"]["close"].iloc[-1])
         st.write(f"**SKEW {sk:.0f}** — " +
                  ("elevated (≥135): downside protection is expensive" if sk >= 135 else
@@ -1255,7 +1353,7 @@ def _tab_volatility():
     if not vx["MOVE"].empty:
         st.plotly_chart(line_chart(vx["MOVE"].tail(252), "MOVE — bond-market volatility, 1 year",
                                    {"SMA 50": sma(vx["MOVE"]["close"], 50).tail(252)}),
-                        width="stretch")
+                        width="stretch", config=PLOTLY_CONFIG)
         mv = float(vx["MOVE"]["close"].iloc[-1])
         st.write(f"**MOVE {mv:.0f}** — " +
                  ("stressed (≥140): bond volatility pricing real rates risk" if mv >= 140 else
@@ -1271,7 +1369,7 @@ def _tab_volatility():
             fig.add_trace(go.Scatter(x=s.index, y=s, name=name))
         fig.update_layout(title="VIX term structure — 1 year", height=320,
                           margin=dict(t=40, b=10))
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
         l9, l30, l3 = (float(v9d["close"].iloc[-1]),
                        float(vm["VIX"]["close"].iloc[-1]),
                        float(v3m["close"].iloc[-1]))
@@ -1291,7 +1389,7 @@ def _tab_volatility():
         fig.update_layout(title=f"VX futures curve — as of {vx_fut_asof:%b %d, %Y}",
                           height=320, margin=dict(t=40, b=10),
                           xaxis_title="Expiration", yaxis_title="Price")
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
         front = float(vx_fut["price"].iloc[0])
         back = float(vx_fut["price"].iloc[-1])
         st.write(f"**Front {front:.2f} → back {back:.2f}** — " +
@@ -1313,7 +1411,7 @@ def _tab_volatility():
             fig.add_trace(go.Scatter(x=both.index, y=both[col], name=col))
         fig.update_layout(title="30-day realized vol vs VIX — 1 year", height=320,
                           margin=dict(t=40, b=10), yaxis_title="Vol (ann. %)")
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
         lv, lr = float(both["VIX (implied)"].iloc[-1]), float(both["Realized 30D"].iloc[-1])
         st.write(f"**VIX {lv:.1f} vs realized {lr:.1f}** — " +
                  ("options pricing fear the tape hasn't shown yet" if lv - lr > 2 else
@@ -1333,7 +1431,7 @@ def _tab_volatility():
         disp = ratio.tail(504)  # 2y chart window
         fig = line_chart(pd.DataFrame({"close": disp}), "HYG / LQD — 2 years",
                          {"SMA 50": sma(ratio, 50).tail(504)})
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
         rl = float(ratio.iloc[-1])
         m50 = float(sma(ratio, 50).iloc[-1])
         st.write(f"**HYG/LQD {rl:.3f}** — " +
@@ -1435,7 +1533,7 @@ def _tab_macro():
             fig = go.Figure(go.Scatter(x=s.index, y=s, line=dict(width=2)))
             fig.update_layout(title=f"{FR.ECON_SERIES[sid]} — 5 years",
                               height=300, margin=dict(t=40, b=10))
-            (col or st).plotly_chart(fig, width="stretch")
+            (col or st).plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
 
         st.subheader("Inflation")
         econ_cards(["CPIAUCSL", "PCEPI", "PCEPILFE", "T5YIE"])
@@ -1456,7 +1554,7 @@ def _tab_macro():
         fig.add_trace(go.Scatter(x=y10.index, y=y10, name="10Y"))
         fig.update_layout(title="Treasury yields (FRED) — 5 years",
                           height=300, margin=dict(t=40, b=10))
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
         spr_hist = (y10 - y2).dropna().tail(260)
         fig = go.Figure(go.Scatter(x=spr_hist.index, y=spr_hist,
                                    line=dict(width=2),
@@ -1465,7 +1563,7 @@ def _tab_macro():
         fig.update_layout(title="10Y–2Y spread — 5 years",
                           height=300, margin=dict(t=40, b=10),
                           yaxis_ticksuffix="pp")
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
 
         st.subheader("US Treasury yield curve")
         yc = load_yield_curve()
@@ -1504,7 +1602,7 @@ def _tab_macro():
             fig.update_layout(height=380, margin=dict(t=40, b=10),
                               xaxis_title="Maturity", yaxis_title="Yield (%)",
                               yaxis_ticksuffix="%")
-            st.plotly_chart(fig, width="stretch")
+            st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
             d = {p[1]: p[2] for p in curves[0][0]}
             if "10Y" in d and "2Y" in d:
                 spr = d["10Y"] - d["2Y"]
@@ -1563,7 +1661,7 @@ def _tab_macro():
             nfig.add_hline(y=0, line_dash="dash", line_color="gray")
             nfig.update_layout(title="NFCI — 5 years (above 0 = tighter than average)",
                                height=300, margin=dict(t=40, b=10))
-            st.plotly_chart(nfig, width="stretch")
+            st.plotly_chart(nfig, width="stretch", config=PLOTLY_CONFIG)
             st.caption("Chicago Fed National Financial Conditions Index: 105 weekly "
                        "financial indicators standardized — positive values mean "
                        "conditions are tighter than their historical (1971–) average, "
@@ -1581,7 +1679,7 @@ def _tab_macro():
     else:
         st.plotly_chart(line_chart(vm["DXY (USD Index)"].tail(252), "DXY — 1 year",
                                    {"SMA 50": sma(vm["DXY (USD Index)"]["close"], 50).tail(252)}),
-                        width="stretch")
+                        width="stretch", config=PLOTLY_CONFIG)
         st.markdown("- " + C.dxy_commentary(vm["DXY (USD Index)"]))
 
 with tabs[3]:
@@ -1610,7 +1708,7 @@ def _tab_sector_rotation():
         fig.update_layout(title="S&P sector rotation — 1-month returns",
                           height=380, margin=dict(t=40, b=100))
         fig.update_xaxes(tickangle=45)
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
     with c2:
         colors = ["#2ecc71" if x >= 0 else "#e74c3c" for x in pdf["3M %"]]
         fig = go.Figure(go.Bar(x=pdf["Sector"], y=pdf["3M %"],
@@ -1618,7 +1716,7 @@ def _tab_sector_rotation():
         fig.update_layout(title="S&P sector rotation — 3-month returns",
                           height=380, margin=dict(t=40, b=100))
         fig.update_xaxes(tickangle=45)
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
     off = pdf[pdf["Sector"].isin(OFFENSIVE_SECTORS)]["1M %"].mean()
     dfn = pdf[pdf["Sector"].isin(DEFENSIVE_SECTORS)]["1M %"].mean()
     st.info(f"**Rotation read:** offensive sectors avg {off:+.1f}% vs defensive "
@@ -1666,7 +1764,7 @@ def _tab_news_risk():
                 meter, "Headline Risk",
                 steps=[{"range": [lo, hi], "color": c}
                        for _lbl, lo, hi, c in HEADLINE_RISK_BANDS]),
-                width="stretch")
+                width="stretch", config=PLOTLY_CONFIG)
             segs = "".join(
                 f"<div style='flex:1;background:{c};"
                 f"color:{'#fff' if i >= 2 else '#333'};text-align:center;"
@@ -1700,7 +1798,7 @@ def _tab_news_risk():
                                 height=240, margin=dict(t=40, b=10, l=10, r=10),
                                 yaxis=dict(range=[0, 100]),
                                 xaxis_title="", yaxis_title="")
-            st.plotly_chart(_nfig, width="stretch")
+            st.plotly_chart(_nfig, width="stretch", config=PLOTLY_CONFIG)
             st.caption("One point per weekday snapshot (recorded after the close). "
                        "History accrues from Oct 22, 2026 — no backfill exists for "
                        "a live headline gauge.")
@@ -1739,7 +1837,7 @@ def _tab_news_risk():
                 title=f"Headlines mentioning each theme (of {len(headlines)} fetched)",
                 height=280, margin=dict(t=40, b=10, l=10, r=10),
                 xaxis_title="Headlines")
-            st.plotly_chart(_tfig, width="stretch")
+            st.plotly_chart(_tfig, width="stretch", config=PLOTLY_CONFIG)
         else:
             st.caption("No tracked themes in today's headlines.")
     else:
@@ -1837,9 +1935,11 @@ def _tab_earnings():
     except Exception as e:  # noqa: BLE001 - banner below, retry next tick
         earnings, earn_ts, err = [], None, str(e)
     st.caption(f"Fetched {earn_ts.astimezone(ZoneInfo('America/Toronto')):%b %d, %Y · %I:%M %p ET} "
-               "(cached up to 1h) · Source: Nasdaq; implied moves: CBOE delayed chain."
+               "(cached up to 1h) · Source: Nasdaq; implied moves: Yahoo Finance "
+               "option chains (CBOE fallback)."
                if earn_ts else
-               "Source: Nasdaq; implied moves: CBOE delayed chain.")
+               "Source: Nasdaq; implied moves: Yahoo Finance option chains "
+               "(CBOE fallback).")
     GL.show("Earnings")
     if err:
         st.warning(f"Earnings feed unavailable: {err}")
@@ -1855,22 +1955,11 @@ def _tab_earnings():
         upcoming = [e for e in earnings
                     if e.get("date", "") > today_str
                     or (e.get("date", "") == today_str and not e.get("eps_actual"))]
-        # Revenue estimates/actuals via FMP (one call covers the whole range).
-        # Hidden behind SHOW_REVENUE_COLUMNS until a viable free source exists.
-        dates = [e.get("date", "") for e in earnings if e.get("date", "")]
-        if SHOW_REVENUE_COLUMNS and dates:
-            revenues, _rev_err = load_revenues(min(dates), max(dates))
-        else:
-            revenues = {}
-        has_rev = SHOW_REVENUE_COLUMNS and bool(revenues)
         if reported:
             st.subheader(f"Reported — yesterday & today ({len(reported)} notable)")
             rrows = []
             verdicts = []
-            rverdicts = []
             for e in reported:
-                r = revenues.get((e.get("symbol") or "").upper(), {})
-                rev_act, rev_est = r.get("revenue_actual"), r.get("revenue_est")
                 row = {"Date": e.get("date", ""), "Symbol": e.get("symbol", ""),
                        "Company": e.get("name", ""),
                        "Mkt Cap ($B)": e.get("mcap_b", ""),
@@ -1880,11 +1969,6 @@ def _tab_earnings():
                                     if e.get("surprise") is not None else "—")}
                 s = e.get("surprise")
                 verdicts.append("beat" if (s or 0) > 0 else "miss" if (s or 0) < 0 else "")
-                if has_rev:
-                    row["Rev actual"] = FMP.fmt_revenue(rev_act)
-                    row["Rev est."] = FMP.fmt_revenue(rev_est)
-                    rs = FMP.revenue_surprise(rev_act, rev_est)
-                    rverdicts.append("beat" if (rs or 0) > 0 else "miss" if (rs or 0) < 0 else "")
                 rrows.append(row)
             def earn_highlight(row):
                 v = verdicts[row.name]
@@ -1908,13 +1992,10 @@ def _tab_earnings():
             st.subheader(f"Upcoming — today & next 7 days ({len(upcoming)} notable)")
             rows = []
             for e in upcoming:
-                r = revenues.get((e.get("symbol") or "").upper(), {})
                 row = {"Date": e.get("date", ""), "Time": e.get("time") or "—",
                        "Symbol": e.get("symbol", ""), "Company": e.get("name", ""),
                        "Mkt Cap ($B)": e.get("mcap_b", ""),
                        "EPS est.": e.get("eps_forecast") or "—"}
-                if has_rev:
-                    row["Rev est."] = FMP.fmt_revenue(r.get("revenue_est"))
                 rows.append(row)
             st.dataframe(pd.DataFrame(rows),
                          width="stretch", hide_index=True)
@@ -1955,7 +2036,8 @@ def _tab_earnings():
                                else "beyond implied")})
             st.dataframe(pd.DataFrame(_srows), width="stretch",
                          hide_index=True)
-        st.caption("Implied = ATM straddle ÷ spot from the CBOE delayed chain, "
+        st.caption("Implied = ATM straddle ÷ spot from the Yahoo Finance "
+                   "option chain (CBOE fallback), "
                    "captured before the print — never backfilled. Actual = "
                    "close-to-close move across the reaction session. Scorecard "
                    "accrues via the daily snapshot; META's Oct 21, 2026 implied "
@@ -1979,7 +2061,7 @@ def _tab_gex():
                "(amplifies moves). Nearest 3 expiries, prior-day open interest. [gex-v5]")
 
     st.subheader("GEX history — SPY")
-    _gh = load_gex_history()
+    _gh, _gh_source = load_gex_history()
     if _gh is None:
         st.info("\U0001F4CA GEX history is being collected — check back once "
                 "a few daily snapshots land.")
@@ -2000,8 +2082,8 @@ def _tab_gex():
         _gfig.update_yaxes(title_text="Net GEX ($M/pt)", secondary_y=False)
         _gfig.update_yaxes(title_text="Spot \u2212 \u03b3flip (pts)",
                            secondary_y=True)
-        st.plotly_chart(_gfig, width="stretch")
-        st.caption("Source: data/options_history.csv (daily archive).")
+        st.plotly_chart(_gfig, width="stretch", config=PLOTLY_CONFIG)
+        st.caption(f"Source: {_gh_source}.")
 
     st.subheader("Put/call — SPY open interest")
     if _gh is not None and "pc_oi" in _gh.columns \
@@ -2017,14 +2099,14 @@ def _tab_gex():
                         annotation_text=f"Trailing median {_med_pc:.2f}")
         _pfig.update_layout(title="SPY — put/call open-interest ratio",
                             height=280, margin=dict(t=40, b=10))
-        st.plotly_chart(_pfig, width="stretch")
+        st.plotly_chart(_pfig, width="stretch", config=PLOTLY_CONFIG)
         _vs = "heavier" if _latest_pc > _med_pc else "lighter"
         st.write(f"Latest **{_latest_pc:.2f}** (trailing median "
                  f"{_med_pc:.2f}) — put hedging {_vs} than usual. SPY puts "
                  f"run structurally heavy for hedging, so read this against "
                  f"its own range, not a 1.0 line.")
-        st.caption("Source: data/options_history.csv (daily archive; total "
-                   "put OI ÷ total call OI across the full SPY chain).")
+        st.caption(f"Source: {_gh_source}; total put OI ÷ total call OI "
+                   "across the full SPY chain.")
     else:
         st.info("Put/call history is being collected — it appears once the "
                 "daily archive rebuild carries the ratio.")
@@ -2113,7 +2195,7 @@ def _tab_gex():
                     f"archive snapshot (as of {g['as_of']}).")
         st.plotly_chart(G.gex_chart(g, f"{name} — net GEX by strike "
                                       f"({', '.join(g['expiries'])})"),
-                        width="stretch")
+                        width="stretch", config=PLOTLY_CONFIG)
         st.info(f"**Read:** {G.gex_read(g)}")
         _strikes = g.get("strikes")
         if _strikes is not None:
@@ -2121,8 +2203,9 @@ def _tab_gex():
                                _strikes.to_csv(index=False),
                                f"gex_by_strike_{etf.lower()}.csv", "text/csv",
                                key=f"dl_gex_{etf}")
-    st.caption("Method: per-contract gamma × open interest from CBOE delayed quotes "
-               "(yfinance chains + Black-Scholes gamma as fallback). "
+    st.caption("Method: per-contract gamma × open interest from Yahoo Finance "
+               "option chains (~15 min delayed; Black-Scholes gamma modelled "
+               "in-house from implied vol; CBOE delayed quotes as fallback). "
                "GEX = (call OI × call γ − put OI × put γ) × 100 × spot. "
                "Assumes dealers long calls / short puts: positive = long gamma "
                "(dampens), negative = short gamma (amplifies). [gex-v5]")
@@ -2139,6 +2222,9 @@ def _tab_fed_watch():
     st.caption("Market-implied odds of Fed moves at upcoming FOMC meetings, "
                "stripped from 30-day Fed Funds futures (CME ZQ).")
     st.markdown(f"**Last FOMC decision:** {F.last_decision_text()}")
+    _fw_warn = F.manual_constants_warning(_toronto_today())
+    if _fw_warn:
+        st.warning(_fw_warn)
     try:
         fw, fw_as_of = load_fedwatch_with_fallback()
     except Exception as e:
@@ -2174,7 +2260,7 @@ def _tab_fed_watch():
             st.markdown(f"#### {m['date'].strftime('%B %d, %Y')} "
                         f"— decision day ({m['days_away']} days away)")
             st.plotly_chart(F.fedwatch_chart(m, "Implied probabilities"),
-                            width="stretch")
+                            width="stretch", config=PLOTLY_CONFIG)
             st.info(f"**Read:** {F.fedwatch_read(m)}")
             if fwh and m["date"] in fwh:
                 st.plotly_chart(
@@ -2182,11 +2268,11 @@ def _tab_fed_watch():
                         fwh[m["date"]],
                         f"{m['date'].strftime('%b %d')} meeting — "
                         "probability history (90 days)"),
-                    width="stretch")
+                    width="stretch", config=PLOTLY_CONFIG)
         rates5y = load_fed_rates_5y()
         if rates5y is not None:
             st.plotly_chart(fed_rates_5y_chart(rates5y),
-                            width="stretch")
+                            width="stretch", config=PLOTLY_CONFIG)
             st.caption("Daily; shaded band = FOMC target range. Source: FRED "
                        "(DFEDTARU, DFEDTARL, DFF). "
                        "Verticals: FOMC decisions (gray dash) \u00b7 CPI releases "

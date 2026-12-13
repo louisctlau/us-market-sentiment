@@ -84,6 +84,24 @@ class _TimeoutSession(requests.Session):
         return super().request(*args, **kwargs)
 
 
+def manual_constants_warning(today: date) -> str | None:
+    """Loud tripwire for the hand-maintained TARGET_RANGE / LAST_DECISION
+    constants (and the glossary's copy of the range): once a scheduled
+    meeting day has fully passed (decision lands 14:00 ET, so the meeting
+    day itself doesn't count) without LAST_DECISION catching up, the tab
+    would silently show the pre-meeting range as current. Returns the
+    warning text, or None while the constants are current."""
+    passed = [d for d, _ in MEETINGS if d < today]
+    if not passed or LAST_DECISION["date"] >= max(passed):
+        return None
+    return (f"⚠️ Fed Watch manual constants may be stale: the "
+            f"{max(passed):%b %d, %Y} FOMC meeting has passed, but "
+            f"LAST_DECISION still records {LAST_DECISION['date']:%b %d, %Y} "
+            f"— TARGET_RANGE, LAST_DECISION (src/fedwatch_v4.py) and the "
+            f"glossary target-range line need updating before the range "
+            f"shown here can be trusted.")
+
+
 def last_decision_text() -> str:
     """One-line summary of the last FOMC decision for the tab header."""
     lo, hi = TARGET_RANGE
