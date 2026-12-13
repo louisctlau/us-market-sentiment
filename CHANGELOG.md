@@ -1,3 +1,9 @@
+## 2026-12-12 — Catalyst countdowns agree after 7 PM ET (Toronto date everywhere)
+
+- Live verification caught the sidebar and Overview briefing disagreeing on the same event: sidebar "PCE (Nov) Wed Dec 23 · in 11d" vs briefing "Next catalyst: PCE (Nov) — Wed Dec 23 (in 10d)" on Sat Dec 12 evening. Root cause: the sidebar computed from the America/Toronto date, while `load_dashboard_state()` stamped `"today": date.today()` — the Streamlit Cloud server's UTC date, already Dec 13 after 7 PM EST.
+- One shared basis now: `_toronto_today()` feeds the sidebar, the dashboard state's `today` (briefing countdown, schedule-expiry warnings, prior-record lookup, Earnings today split), the regime-history percentile windows, and the Fed-rates lookback start; `_countdown_label()` renders both catalyst surfaces. No `date.today()` remains in app.py.
+- Verified by simulation: Dec 12 19:46 ET and Dec 13 00:01 UTC both read PCE "in 11d" on sidebar and briefing; the count drops to 10d only after Toronto midnight. AppTest clean.
+
 ## 2026-12-12 — Catalyst schedules extended through 2027, with a loud expiry guard
 
 - The sidebar catalyst lists were about to expire: CPI ended Dec 10, 2026 and payrolls Dec 4 (both past), PCE Dec 23 — after Dec 23 the sidebar and Overview "Next catalyst" would have silently shown FOMC only. CPI, payrolls (Employment Situation) and PCE (Personal Income and Outlays) lists now run through Dec 2027, verified Dec 12, 2026 against the official BLS schedules (bls.gov/schedule/news_release/cpi.htm and empsit.htm) and BEA schedule (bea.gov/news/schedule/next-year), cross-checked against the OMB Principal Federal Economic Indicators schedule for 2027. December 2026 CPI lands Jan 13, 2027; December payrolls Jan 8; December PCE Jan 28.

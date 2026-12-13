@@ -127,6 +127,26 @@ _PCE_DATES = [date(2026, 9, 30), date(2026, 10, 29), date(2026, 11, 25),
               date(2027, 10, 28), date(2027, 11, 24), date(2027, 12, 22)]
 
 
+_TORONTO = ZoneInfo("America/Toronto")
+
+
+def _toronto_today(now=None):
+    """Calendar date in America/Toronto — the one date basis for every
+    user-facing 'today' (sidebar, briefing, earnings split). Never use
+    date.today() here: Streamlit Cloud runs on UTC, so after 7/8 PM ET
+    the server date is already tomorrow and countdowns disagree."""
+    if now is None:
+        return datetime.now(_TORONTO).date()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=_TORONTO)
+    return now.astimezone(_TORONTO).date()
+
+
+def _countdown_label(event_date, today):
+    n = (event_date - today).days
+    return "today" if n == 0 else "tomorrow" if n == 1 else f"in {n}d"
+
+
 def _ref_month(d):
     # Release's reference month: CPI/payrolls/PCE always report the
     # previous month (e.g. the Oct 14 CPI covers September).
@@ -169,10 +189,9 @@ def _catalyst_schedule_warnings(today, horizon_days=60):
 
 
 st.sidebar.subheader("Upcoming catalysts")
-_today = datetime.now(ZoneInfo("America/Toronto")).date()
+_today = _toronto_today()
 for _name, _d, _t, _p in _next_catalysts(_today):
-    _n = (_d - _today).days
-    _when = "today" if _n == 0 else "tomorrow" if _n == 1 else f"in {_n}d"
+    _when = _countdown_label(_d, _today)
     _label = f"{_name} ({_p})" if _p else _name
     st.sidebar.markdown(f"**{_label}**<br>{_d.strftime('%a %b %d')} · {_t} · {_when}",
                         unsafe_allow_html=True)
@@ -335,7 +354,7 @@ def load_fed_rates_5y():
     # Optional: None on failure, never raises — the 5y chart is skipped
     # if FRED is down. Daily target band (DFEDTARU/DFEDTARL) + effective (DFF).
     try:
-        start = (date.today() - timedelta(days=5 * 366)).isoformat()
+        start = (_toronto_today() - timedelta(days=5 * 366)).isoformat()
         up = FR.get_series("DFEDTARU", observation_start=start)
         lo = FR.get_series("DFEDTARL", observation_start=start)
         eff = FR.get_series("DFF", observation_start=start)
@@ -637,7 +656,7 @@ def load_dashboard_state():
         "breakdown": breakdown, "past_comps": past_comps, "score": score,
         "fear": fear, "fear_detail": fear_detail,
         "rot": rot, "rot_detail": rot_detail, "snaps": snaps,
-        "today": date.today(),
+        "today": _toronto_today(),
         "history_mtime": _history_mtime(),
         "data_key": _data_key(data_ts, idx, vm),
         "asof": data_ts.astimezone(ZoneInfo("America/Toronto")).strftime(
@@ -769,8 +788,7 @@ def _tab_overview():
     _nc = _next_catalysts(_today)
     if _nc:
         _n0, _d0, _t0, _p0 = _nc[0]
-        _nd = (_d0 - _today).days
-        _nwhen = "today" if _nd == 0 else "tomorrow" if _nd == 1 else f"in {_nd}d"
+        _nwhen = _countdown_label(_d0, _today)
         _nc_txt = (f"{_n0}{f' ({_p0})' if _p0 else ''} — {_d0:%a %b %d}, "
                    f"{_t0} ({_nwhen})")
     else:
@@ -882,8 +900,8 @@ def _tab_overview():
     # --- Regime history: percentiles + extremes log ---
     with st.expander("Regime history & extremes log"):
         _recs = H.records(_hist)
-        _p1, _n1 = H.percentile_of(score_today, _recs, 365)
-        _p5, _n5 = H.percentile_of(score_today, _recs, 1825)
+        _p1, _n1 = H.percentile_of(score_today, _recs, 365, today=_today)
+        _p5, _n5 = H.percentile_of(score_today, _recs, 1825, today=_today)
         if _p1 is not None and _p5 is not None:
             st.markdown(f"Today's composite ({score_today:.1f}) sits at the "
                         f"**{ordinal(round(_p1))} percentile** of the past year "
