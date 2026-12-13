@@ -7,6 +7,7 @@ import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 import os
+import time
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
@@ -25,7 +26,7 @@ from src import sentiment_attrib as SA
 from src import earnings_iv as EIV
 from src import history as H
 from src.econ_calendar_v3 import fetch_calendar
-from src.data import (
+from src.data_v2 import (
     CROSS_ASSETS,
     DEFENSIVE_SECTORS,
     INDICES,
@@ -202,61 +203,136 @@ st.sidebar.divider()
 st.sidebar.page_link("pages/changelog.py", label="Changelog")
 
 
+class _PartialLoadError(Exception):
+    """A loader got usable-but-incomplete data. Raised instead of
+    returned so st.cache_data never caches the partial result (it never
+    caches exceptions — the raise-don't-cache pattern load_gex uses);
+    the caller renders `partial` now (warning banner, neutral sleeves)
+    and a later retry can succeed instead of the gap being pinned for
+    the whole TTL."""
+
+    def __init__(self, partial, message="partial load"):
+        super().__init__(message)
+        self.partial = partial
+
+
+# Short negative cache for failed/partial shared-state loads. The loaders
+# below raise on failure so failures are never cached for their TTL —
+# but load_dashboard_state() runs at the top of all 10 tab fragments, so
+# without this a dead feed would refetch ~10x per 5-min tick. A failure
+# is remembered for _FAIL_RETRY_S, then retried; ↻ Refresh clears it.
+_FAIL_RETRY_S = 120
+_fail_cache: dict = {}
+
+
+def _shared_load(key, loader, make_fallback):
+    """Run a raise-on-failure cached loader for shared state.
+
+    Returns (value, error_str_or_None). On _PartialLoadError the partial
+    payload is the value; on any other exception make_fallback(exc) is.
+    Failures are negative-cached for _FAIL_RETRY_S (see above)."""
+    ent = _fail_cache.get(key)
+    if ent is not None and time.monotonic() - ent[0] < _FAIL_RETRY_S:
+        return ent[1], ent[2]
+    try:
+        value = loader()
+    except _PartialLoadError as e:
+        _fail_cache[key] = (time.monotonic(), e.partial, str(e))
+        return e.partial, str(e)
+    except Exception as e:  # noqa: BLE001 - degraded value + banner
+        value = make_fallback(e)
+        _fail_cache[key] = (time.monotonic(), value, str(e))
+        return value, str(e)
+    _fail_cache.pop(key, None)
+    return value, None
+
+
+def _empty_price_bundle():
+    """All-empty price bundle, same shape as load_data()'s return, for
+    the unexpected-exception path (partial bundles ride the exception)."""
+    empty = lambda names: {k: pd.DataFrame() for k in names}  # noqa: E731
+    rot_syms = {**ROTATION_GROWTH, **ROTATION_SAFE}
+    return (empty(INDICES), empty(VOL_MACRO), empty(VOL_EXTRA),
+            empty(SECTORS), empty(CROSS_ASSETS),
+            empty({"RSP (Equal-Weight S&P)": "RSP"}), empty(rot_syms),
+            datetime.now(timezone.utc))
+
+
 @st.cache_data(ttl=900)
 def load_data():
-    idx = fetch_all(INDICES, period="1y")
-    vm = fetch_all(VOL_MACRO, period="1y")
-    vx = fetch_all(VOL_EXTRA, period="1y")
-    sec = fetch_all(SECTORS, period="6mo")
-    xa = fetch_all(CROSS_ASSETS, period="1y")
-    br = fetch_all({"RSP (Equal-Weight S&P)": "RSP"}, period="1y")
+    # One overall deadline across all groups: the bounded parallel fetch
+    # in src/data_v2.py means a tarpitted Yahoo day costs ~75s once, not
+    # a hung page. Any empty frame raises _PartialLoadError carrying the
+    # partial bundle, so a bad Yahoo minute is rendered (banner +
+    # neutral sleeves) but never cached for the 900s TTL.
+    deadline = time.monotonic() + 75
+    idx = fetch_all(INDICES, period="1y", deadline=deadline)
+    vm = fetch_all(VOL_MACRO, period="1y", deadline=deadline)
+    vx = fetch_all(VOL_EXTRA, period="1y", deadline=deadline)
+    sec = fetch_all(SECTORS, period="6mo", deadline=deadline)
+    xa = fetch_all(CROSS_ASSETS, period="1y", deadline=deadline)
+    br = fetch_all({"RSP (Equal-Weight S&P)": "RSP"}, period="1y",
+                   deadline=deadline)
     # Risk-off rotation baskets (Tasty formula): day-% change only. Reuse the
     # sector frames already fetched; pull just the 8 non-sector tickers.
     rot_syms = {**ROTATION_GROWTH, **ROTATION_SAFE}
     rot_new = fetch_all({k: t for k, t in rot_syms.items() if k not in sec},
-                        period="5d")
+                        period="5d", deadline=deadline)
     rot_data = {k: sec[k] if k in sec else rot_new[k] for k in rot_syms}
-    return idx, vm, vx, sec, xa, br, rot_data, datetime.now(timezone.utc)
+    bundle = (idx, vm, vx, sec, xa, br, rot_data,
+              datetime.now(timezone.utc))
+    empty = sorted({name for group in (idx, vm, vx, sec, xa, br, rot_new)
+                    for name, df in group.items() if df.empty})
+    if empty:
+        raise _PartialLoadError(
+            bundle, f"price feed incomplete: {', '.join(empty)}")
+    return bundle
 
 
 @st.cache_data(ttl=6 * 3600)
 def load_credit_5y():
-    return fetch_all({k: CROSS_ASSETS[k] for k in ("High-Yield (HYG)", "Inv-Grade (LQD)")},
-                     period="5y")
+    out = fetch_all({k: CROSS_ASSETS[k] for k in ("High-Yield (HYG)", "Inv-Grade (LQD)")},
+                    period="5y", deadline=time.monotonic() + 45)
+    if any(df.empty for df in out.values()):
+        raise _PartialLoadError(out, "credit history incomplete")
+    return out
 
 
 @st.cache_data(ttl=6 * 3600)
 def load_score_fred():
     """FRED series the sentiment score needs. Independent of the Macro tab's
-    strict loader: one dead series is skipped, a missing key yields {} —
-    every consumer degrades to neutral 50."""
+    strict loader: consumers degrade to neutral 50 for a missing series.
+    A partial result raises _PartialLoadError carrying what did load, so
+    a transient FRED failure is retried in minutes instead of neutralling
+    Macro/Credit inputs for the whole 6h TTL."""
     out = {}
     for sid in ("DGS2", "UNRATE", "BAMLH0A0HYM2"):
         try:
             out[sid] = FR.get_series(sid, observation_start="2020-01-01")
         except Exception:
             continue
+    if len(out) < 3:
+        missing = ", ".join(s for s in ("DGS2", "UNRATE", "BAMLH0A0HYM2")
+                            if s not in out)
+        raise _PartialLoadError(out, f"FRED score series missing: {missing}")
     return out
 
 
 @st.cache_data(ttl=900)
 def load_news():
-    try:
-        hs = fetch_headlines(30)
-        return hs, None, datetime.now(timezone.utc)
-    except Exception as e:
-        return [], str(e), None
+    # Failures raise instead of being returned (see load_gex note below):
+    # a cached error tuple pinned "News feed unavailable" for 15 min.
+    return fetch_headlines(30), datetime.now(timezone.utc)
 
 
 @st.cache_data(ttl=3600)
 def load_calendar():
-    try:
-        return fetch_calendar(), None
-    except Exception as e:
-        return [], str(e)
+    # Failures raise (see load_news); the fetch stamp rides the cached
+    # tuple so the caption shows when the data was actually fetched.
+    return fetch_calendar(), datetime.now(timezone.utc)
 
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=900)
 def load_gex(etf: str):
     # Failures raise instead of being returned: cache_data never caches
     # exceptions, so a stale error string can't persist across deploys.
@@ -393,10 +469,8 @@ def fed_rates_5y_chart(df: pd.DataFrame) -> go.Figure:
 
 @st.cache_data(ttl=3600)
 def load_earnings():
-    try:
-        return fetch_earnings(), None
-    except Exception as e:
-        return [], str(e)
+    # Failures raise (see load_news); fetch stamp rides the cached tuple.
+    return fetch_earnings(), datetime.now(timezone.utc)
 
 
 @st.cache_data(ttl=3600)
@@ -471,12 +545,10 @@ def load_yield_curve():
 
 @st.cache_data(ttl=3600)
 def load_vix_futures():
-    # Latest VX futures curve from CBOE's free settlement CSVs; (curve, asof, err).
-    try:
-        curve, asof = fetch_vix_futures_curve()
-        return curve, asof, None
-    except Exception as e:
-        return None, None, str(e)
+    # Latest VX futures curve from CBOE's free settlement CSVs;
+    # (curve, asof). Failures raise (see load_news) so a CBOE hiccup
+    # isn't cached as "unavailable" for the hour.
+    return fetch_vix_futures_curve()
 
 
 def gauge(value: float, title: str, color_ranges=True, invert=False,
@@ -607,11 +679,18 @@ def load_dashboard_state():
     global vx_fut, vx_fut_asof, vx_fut_err, sfred, cr5y
     global headlines, news_err, news_ts, headline_meter, headline_detail
     global spy_gex, fed
-    idx, vm, vx, sec, xa, br, rot_data, data_ts = load_data()
-    vx_fut, vx_fut_asof, vx_fut_err = load_vix_futures()
-    sfred = load_score_fred()
-    cr5y = load_credit_5y()
-    headlines, news_err, news_ts = load_news()
+    (idx, vm, vx, sec, xa, br, rot_data, data_ts), _data_err = _shared_load(
+        "data", load_data, lambda e: _empty_price_bundle())
+    (vx_fut, vx_fut_asof), vx_fut_err = _shared_load(
+        "vix_futures", load_vix_futures, lambda e: (None, None))
+    sfred, _sfred_err = _shared_load(
+        "score_fred", load_score_fred, lambda e: {})
+    cr5y, _cr_err = _shared_load(
+        "credit_5y", load_credit_5y,
+        lambda e: {k: pd.DataFrame()
+                   for k in ("High-Yield (HYG)", "Inv-Grade (LQD)")})
+    (headlines, news_ts), news_err = _shared_load(
+        "news", load_news, lambda e: ([], None))
     headline_meter, headline_detail = (risk_meter(headlines) if headlines
                                        else (0.0, "no headlines"))
     # Today-only composite inputs: SPY dealer positioning + Fed stance.
@@ -642,8 +721,20 @@ def load_dashboard_state():
     fear, fear_detail = S.fear_context(vm["VIX"], idx["S&P 500"])
     rot, rot_detail = S.risk_off_rotation(rot_data)
     snaps = {n: technical_snapshot(df) for n, df in idx.items() if not df.empty}
-    failed = sorted({name for group in (idx, vm, vx, sec, xa, br)
+    failed = sorted({name for group in (idx, vm, vx, sec, xa, br, cr5y)
                      for name, df in group.items() if df.empty})
+    # Honest dating: the stamp names the latest bar actually in the
+    # bundle plus when it was fetched — daily bars on a weekend (or
+    # after a partial fetch) no longer wear today's date as "as of".
+    _bar_dates = [df.index[-1] for group in (idx, vm, vx, sec, xa, br)
+                  for df in group.values() if not df.empty]
+    bars_through = max(_bar_dates) if _bar_dates else None
+    _fetched = data_ts.astimezone(ZoneInfo("America/Toronto"))
+    asof = (f"Daily bars through {bars_through:%b %d, %Y} · fetched "
+            f"{_fetched:%b %d, %Y · %I:%M %p ET}"
+            if bars_through is not None else
+            f"Daily bars unavailable · fetched "
+            f"{_fetched:%b %d, %Y · %I:%M %p ET}")
     return {
         "idx": idx, "vm": vm, "vx": vx, "sec": sec, "xa": xa, "br": br,
         "rot_data": rot_data, "data_ts": data_ts,
@@ -659,8 +750,8 @@ def load_dashboard_state():
         "today": _toronto_today(),
         "history_mtime": _history_mtime(),
         "data_key": _data_key(data_ts, idx, vm),
-        "asof": data_ts.astimezone(ZoneInfo("America/Toronto")).strftime(
-            "%b %d, %Y · %I:%M %p ET"),
+        "bars_through": bars_through,
+        "asof": asof,
     }
 
 
@@ -696,15 +787,17 @@ fear_detail = _STATE["fear_detail"]
 rot = _STATE["rot"]
 rot_detail = _STATE["rot_detail"]
 snaps = _STATE["snaps"]
+asof = _STATE["asof"]
 if failed:
     st.warning(f"Data unavailable for: {', '.join(failed)} — "
                "affected widgets show neutral values.")
 col_ts, col_btn = st.columns([5, 1])
 with col_ts:
-    st.caption(f"Data refreshed {data_ts.astimezone(ZoneInfo('America/Toronto')):%b %d, %Y · %I:%M %p ET} · panels auto-refresh every 5 min · ↻ Refresh reloads now")
+    st.caption(f"{asof} · panels auto-refresh every 5 min · ↻ Refresh reloads now")
 with col_btn:
     if st.button("↻ Refresh", width="stretch"):
         st.cache_data.clear()
+        _fail_cache.clear()
         st.rerun()
 
 
@@ -744,8 +837,7 @@ FRAGMENT_RUN_EVERY_S = 300
 tabs = st.tabs(["Overview", "Indices", "Volatility", "Macro",
                 "Sector Rotation", "News Risk", "Economic Calendar", "Earnings",
                 "GEX", "Fed Watch"])
-_DATA_ASOF = data_ts.astimezone(ZoneInfo("America/Toronto")).strftime(
-    "%b %d, %Y · %I:%M %p ET")
+_DATA_ASOF = asof
 
 # ---------------- OVERVIEW ----------------
 @st.fragment(run_every=FRAGMENT_RUN_EVERY_S, key="tab_overview")
@@ -769,8 +861,8 @@ def _tab_overview():
     _DATA_ASOF = _s["asof"]
     history_mtime = _s["history_mtime"]
     data_key = _s["data_key"]
-    st.caption(f"Data as of {_DATA_ASOF} · composite & sleeves from live feeds; "
-               "history panels read data/history.json.")
+    st.caption(f"{_DATA_ASOF} · composite & sleeves from Yahoo Finance "
+               "daily bars; history panels read data/history.json.")
     # --- Prior-day sleeves: prefer the frozen daily snapshot so the
     # briefing (and the day-over-day caption below) agree with
     # "What changed" — all three then read the same yesterday. Falls back
@@ -1060,7 +1152,7 @@ def _tab_indices():
     idx = _s["idx"]
     snaps = _s["snaps"]
     _DATA_ASOF = _s["asof"]
-    st.caption(f"Data as of {_DATA_ASOF} · Yahoo Finance daily bars.")
+    st.caption(f"{_DATA_ASOF} · Yahoo Finance.")
     GL.show("Indices")
     for name, df in idx.items():
         if df.empty:
@@ -1107,7 +1199,7 @@ def _tab_volatility():
     vx_fut_err = _s["vx_fut_err"]
     _DATA_ASOF = _s["asof"]
     st.subheader("Volatility overview")
-    st.caption(f"Data as of {_DATA_ASOF}"
+    st.caption(f"{_DATA_ASOF}"
                + (f" · VX futures curve as of {vx_fut_asof:%b %d, %Y} (CBOE)"
                   if vx_fut_asof else ""))
     GL.show("Volatility")
@@ -1229,7 +1321,10 @@ def _tab_volatility():
                   "implied and realized roughly in line"))
 
     st.subheader("Credit fear gauge — HYG/LQD")
-    cr5y = load_credit_5y()
+    cr5y, _cr_err = _shared_load(
+        "credit_5y", load_credit_5y,
+        lambda e: {k: pd.DataFrame()
+                   for k in ("High-Yield (HYG)", "Inv-Grade (LQD)")})
     hyg, lqd = cr5y["High-Yield (HYG)"], cr5y["Inv-Grade (LQD)"]
     if hyg.empty or lqd.empty:
         st.warning("Credit data unavailable.")
@@ -1498,7 +1593,7 @@ def _tab_sector_rotation():
     _s = load_dashboard_state()
     sec = _s["sec"]
     _DATA_ASOF = _s["asof"]
-    st.caption(f"Data as of {_DATA_ASOF} · Yahoo Finance sector ETFs.")
+    st.caption(f"{_DATA_ASOF} · Yahoo Finance sector ETFs.")
     GL.show("Sector Rotation")
     perf = []
     for name, df in sec.items():
@@ -1658,10 +1753,15 @@ with tabs[5]:
 def _tab_econ_calendar():
     # No shared state: this tab re-calls its own cached loader(s)
     # below, so there is nothing to reload here.
-    st.caption(f"Data as of {datetime.now(ZoneInfo('America/Toronto')):%b %d, %Y · %I:%M %p ET} "
-               "(cached up to 1h) · Source: Nasdaq.")
+    try:
+        events, cal_ts = load_calendar()
+        err = None
+    except Exception as e:  # noqa: BLE001 - banner below, retry next tick
+        events, cal_ts, err = [], None, str(e)
+    st.caption(f"Fetched {cal_ts.astimezone(ZoneInfo('America/Toronto')):%b %d, %Y · %I:%M %p ET} "
+               "(cached up to 1h) · Source: Nasdaq." if cal_ts else
+               "Source: Nasdaq.")
     GL.show("Economic Calendar")
-    events, err = load_calendar()
     if err:
         st.warning(f"Calendar feed unavailable: {err}")
     elif events:
@@ -1731,10 +1831,16 @@ def _tab_earnings():
     _s = load_dashboard_state()
     _today = _s["today"]
     history_mtime = _s["history_mtime"]
-    st.caption(f"Data as of {datetime.now(ZoneInfo('America/Toronto')):%b %d, %Y · %I:%M %p ET} "
-               "(cached up to 1h) · Source: Nasdaq; implied moves: CBOE delayed chain.")
+    try:
+        earnings, earn_ts = load_earnings()
+        err = None
+    except Exception as e:  # noqa: BLE001 - banner below, retry next tick
+        earnings, earn_ts, err = [], None, str(e)
+    st.caption(f"Fetched {earn_ts.astimezone(ZoneInfo('America/Toronto')):%b %d, %Y · %I:%M %p ET} "
+               "(cached up to 1h) · Source: Nasdaq; implied moves: CBOE delayed chain."
+               if earn_ts else
+               "Source: Nasdaq; implied moves: CBOE delayed chain.")
     GL.show("Earnings")
-    earnings, err = load_earnings()
     if err:
         st.warning(f"Earnings feed unavailable: {err}")
     elif earnings:
@@ -1956,12 +2062,12 @@ def _tab_gex():
                    f"↻ Refresh reloads.")
     elif _live and not _arch:
         st.caption("Chain data: live Yahoo Finance option chains "
-                   "(~15 min delayed), cached up to 1h — ↻ Refresh reloads.")
+                   "(~15 min delayed), cached up to 15 min — ↻ Refresh reloads.")
     elif _live and _arch:
         st.caption(f"Chain data: live Yahoo Finance option chains for "
                    f"{', '.join(_live)}; {', '.join(_arch)} on the "
                    f"archive snapshot (as of {_arch_date}). Cached up "
-                   f"to 1h — ↻ Refresh reloads.")
+                   f"to 15 min — ↻ Refresh reloads.")
     else:
         st.caption("Chain data unavailable — live chain and archive "
                    "both failed. ↻ Refresh reloads.")

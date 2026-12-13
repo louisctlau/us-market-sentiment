@@ -19,7 +19,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from .data import DEFENSIVE_SECTORS, OFFENSIVE_SECTORS, ROTATION_GROWTH, ROTATION_SAFE, pct_change
+from .data_v2 import DEFENSIVE_SECTORS, OFFENSIVE_SECTORS, ROTATION_GROWTH, ROTATION_SAFE, pct_change
 from .technicals import ordinal, rsi, sma
 
 
