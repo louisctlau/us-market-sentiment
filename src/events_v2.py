@@ -1,12 +1,19 @@
 """Event dates for chart annotations (FOMC decisions, CPI releases).
 
-FOMC decision dates are derived from the scheduled meeting calendar
-(decision day = second day of the meeting). CPI dates are the 2026 BLS
-release schedule. New module (2026-10-10).
+Historical FOMC decision dates are derived from the scheduled meeting
+calendar (decision day = second day of the meeting), 2022-2026; 2027+
+decisions come from fedwatch_v3.MEETINGS (the maintained schedule, so
+there is one list to extend, not two). CPI dates are the BLS release
+schedule through Dec 2027 (verified Dec 12, 2026 at
+bls.gov/schedule/news_release/cpi.htm). Renamed from events.py
+2026-12-12 so Streamlit Cloud picks up the fresh module instead of
+serving the stale one.
 """
 from __future__ import annotations
 
 from datetime import date, timedelta
+
+from .fedwatch_v3 import MEETINGS as _FEDWATCH_MEETINGS
 
 # FOMC scheduled meeting *start* dates, 2022-2026. Standard FOMC calendar.
 _FOMC_STARTS = [
@@ -21,15 +28,21 @@ _FOMC_STARTS = [
     date(2026, 1, 27), date(2026, 3, 17), date(2026, 4, 28), date(2026, 6, 16),
     date(2026, 7, 28), date(2026, 9, 15), date(2026, 10, 27), date(2026, 12, 8),
 ]
-FOMC_DECISIONS = [d + timedelta(days=1) for d in _FOMC_STARTS]
+FOMC_DECISIONS = sorted(
+    {d + timedelta(days=1) for d in _FOMC_STARTS}
+    | {d for d, _ in _FEDWATCH_MEETINGS})
 
-# BLS CPI release schedule, 2026 (matches the sidebar catalyst dates,
-# verified at bls.gov/schedule/2026).
+# BLS CPI release schedule, 2026-2027 (matches the sidebar catalyst
+# dates; verified Dec 12, 2026 at bls.gov/schedule/news_release/cpi.htm).
 CPI_DATES = [
     date(2026, 1, 13), date(2026, 2, 11), date(2026, 3, 11),
     date(2026, 4, 10), date(2026, 5, 12), date(2026, 6, 10),
     date(2026, 7, 14), date(2026, 8, 12), date(2026, 9, 11),
     date(2026, 10, 14), date(2026, 11, 10), date(2026, 12, 10),
+    date(2027, 1, 13), date(2027, 2, 11), date(2027, 3, 10),
+    date(2027, 4, 13), date(2027, 5, 12), date(2027, 6, 10),
+    date(2027, 7, 14), date(2027, 8, 11), date(2027, 9, 14),
+    date(2027, 10, 14), date(2027, 11, 10), date(2027, 12, 10),
 ]
 
 

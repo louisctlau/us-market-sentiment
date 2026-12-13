@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from plotly.subplots import make_subplots
 
 from src import commentary_v2 as C
-from src import events as EV
+from src import events_v2 as EV
 from src import fedwatch_v3 as F
 from src import fmp as FMP
 from src import fred as FR
@@ -101,15 +101,30 @@ st.caption(market_status())
 st.page_link("pages/changelog.py", label="Changelog")
 
 # ---- Sidebar: upcoming catalysts countdown ----
-# CPI/payrolls dates verified at bls.gov/schedule/2026; PCE (Personal
-# Income and Outlays) at bea.gov/news/schedule; FOMC mirrors F.MEETINGS.
+# CPI/payrolls verified Dec 12, 2026 at bls.gov/schedule/news_release/
+# cpi.htm and empsit.htm; PCE (Personal Income and Outlays) at
+# bea.gov/news/schedule/next-year; FOMC mirrors F.MEETINGS. Cross-checked
+# against the OMB Principal Federal Economic Indicators schedule for 2027.
 # Release times: BLS and BEA reports hit at 8:30 AM ET; the FOMC statement
-# at 2:00 PM ET (press conference 2:30 PM). Extend these lists as new
-# schedules publish.
-_CPI_DATES = [date(2026, 10, 14), date(2026, 11, 10), date(2026, 12, 10)]
-_PAYROLLS_DATES = [date(2026, 10, 2), date(2026, 11, 6), date(2026, 12, 4)]
+# at 2:00 PM ET (press conference 2:30 PM). Lists run through Dec 2027;
+# _catalyst_schedule_warnings() below makes expiry loud ~60 days ahead
+# instead of the sidebar silently dropping to FOMC-only.
+_CPI_DATES = [date(2026, 10, 14), date(2026, 11, 10), date(2026, 12, 10),
+              date(2027, 1, 13), date(2027, 2, 11), date(2027, 3, 10),
+              date(2027, 4, 13), date(2027, 5, 12), date(2027, 6, 10),
+              date(2027, 7, 14), date(2027, 8, 11), date(2027, 9, 14),
+              date(2027, 10, 14), date(2027, 11, 10), date(2027, 12, 10)]
+_PAYROLLS_DATES = [date(2026, 10, 2), date(2026, 11, 6), date(2026, 12, 4),
+                   date(2027, 1, 8), date(2027, 2, 5), date(2027, 3, 5),
+                   date(2027, 4, 2), date(2027, 5, 7), date(2027, 6, 4),
+                   date(2027, 7, 2), date(2027, 8, 6), date(2027, 9, 3),
+                   date(2027, 10, 8), date(2027, 11, 5), date(2027, 12, 3)]
 _PCE_DATES = [date(2026, 9, 30), date(2026, 10, 29), date(2026, 11, 25),
-              date(2026, 12, 23)]
+              date(2026, 12, 23),
+              date(2027, 1, 28), date(2027, 2, 25), date(2027, 3, 31),
+              date(2027, 4, 29), date(2027, 5, 27), date(2027, 6, 25),
+              date(2027, 7, 29), date(2027, 8, 25), date(2027, 9, 30),
+              date(2027, 10, 28), date(2027, 11, 24), date(2027, 12, 22)]
 
 
 def _ref_month(d):
@@ -136,6 +151,23 @@ def _next_catalysts(today):
     return out
 
 
+def _catalyst_schedule_warnings(today, horizon_days=60):
+    """Expiry guard: one warning per catalyst list that has no dates left
+    or runs out within horizon_days, so a stale schedule is loud in the
+    sidebar/Overview instead of silently dropping catalysts."""
+    schedules = [("CPI", _CPI_DATES), ("Non-farm payrolls", _PAYROLLS_DATES),
+                 ("PCE", _PCE_DATES),
+                 ("FOMC decision", [d for d, _ in F.MEETINGS])]
+    warnings = []
+    for name, dates in schedules:
+        if not dates or max(dates) < today + timedelta(days=horizon_days):
+            end = max(dates).strftime("%b %d, %Y") if dates else "unknown"
+            warnings.append(
+                f"{name} schedule ends {end} — extend the catalyst lists "
+                f"in app.py from the BLS/BEA/Fed release schedules.")
+    return warnings
+
+
 st.sidebar.subheader("Upcoming catalysts")
 _today = datetime.now(ZoneInfo("America/Toronto")).date()
 for _name, _d, _t, _p in _next_catalysts(_today):
@@ -144,6 +176,8 @@ for _name, _d, _t, _p in _next_catalysts(_today):
     _label = f"{_name} ({_p})" if _p else _name
     st.sidebar.markdown(f"**{_label}**<br>{_d.strftime('%a %b %d')} · {_t} · {_when}",
                         unsafe_allow_html=True)
+for _warn in _catalyst_schedule_warnings(_today):
+    st.sidebar.caption(f"⚠️ {_warn}")
 st.sidebar.markdown('<div class="sidebar-spacer"></div>', unsafe_allow_html=True)
 st.sidebar.divider()
 st.sidebar.page_link("pages/changelog.py", label="Changelog")
@@ -751,6 +785,8 @@ def _tab_overview():
         st.markdown("- **Biggest sleeve mover:** no sleeve moved more than "
                     "0.5 pts since yesterday — a steady tape.")
     st.markdown(f"- **Next catalyst:** {_nc_txt}.")
+    for _warn in _catalyst_schedule_warnings(_today):
+        st.caption(f"⚠️ {_warn}")
     GL.show("Overview")
 
     c1, c2 = st.columns([1, 2])
