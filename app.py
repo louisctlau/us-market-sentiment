@@ -18,7 +18,7 @@ from src import commentary_v2 as C
 from src import events_v3 as EV
 from src import fedwatch_v4 as F
 from src import fred as FR
-from src import gex_v2 as G
+from src import gex_v3 as G
 from src import glossary_v2 as GL
 from src import sahm as SH
 from src import sentiment_v2 as S

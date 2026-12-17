@@ -4,5 +4,5 @@ yfinance>=0.2.40,<2
 pandas>=2.0,<4
 numpy>=1.26,<3
 requests>=2.31,<3
-curl-cffi>=0.7,<1  # realistic TLS fingerprint for FRED downloads (fedwatch_v4.py)
+curl-cffi>=0.7,<1  # Chrome impersonation: FRED downloads (fedwatch_v4.py) + Yahoo GEX chains (src/gex_v3.py)
 vaderSentiment>=3.3.2,<4  # headline sentiment for News Risk tab (src/news.py)

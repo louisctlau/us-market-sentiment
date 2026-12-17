@@ -14,6 +14,18 @@ server-side fetch (urllib, curl, even a real browser) now gets a 403
 fedwatch and iv_history) so Streamlit Cloud picks up the fresh module
 after the γflip fix; old path deleted from the repo tree in this push.
 
+2026-12-17: Yahoo chain fetch now runs impersonated-first
+(Chrome-impersonating curl_cffi session, plain bounded session as
+fallback), mirroring Portfolio Lab's Dec 14 fix — the plain session
+429s ("Crumb fetch rate-limited") while the impersonated session
+works from the same machine in the same minute, so GEX had been
+silently serving the archive snapshot. Renamed gex_v2 -> gex_v3 so
+Streamlit Cloud picks up the fresh module; old path deleted from
+the repo tree in this push. The γflip line is also drawn as an
+explicit legend trace (not just a vline annotation) so it is
+unmissable on the chart whenever a flip exists inside the ±8%
+window; when the total is one-signed there is still no flip.
+
 Dealer positioning assumption (standard): dealers are long calls / short
 puts, so
 
@@ -148,6 +160,44 @@ class _TimeoutSession(requests.Session):
         return super().request(*args, **kwargs)
 
 
+def _curl_session(timeout: float = 15):
+    """Chrome-impersonating session with a per-request timeout.
+
+    Returns None when curl_cffi is unavailable — callers then run
+    the plain-session path only. Mirrors Portfolio Lab's
+    yahoo_session_v2.curl_session (2026-12-14).
+    """
+    try:
+        from curl_cffi.requests import Session as _CurlSession
+
+        class _CurlTimeoutSession(_CurlSession):
+            def request(self, *args, **kwargs):
+                kwargs.setdefault("timeout", timeout)
+                return super().request(*args, **kwargs)
+
+        return _CurlTimeoutSession(impersonate="chrome")
+    except Exception:  # noqa: BLE001 - curl_cffi missing; degrade gracefully
+        return None
+
+
+def _yahoo_sessions(timeout: float = 15) -> list:
+    """Yahoo transports to try, in order: impersonated, then plain.
+
+    Both are timeout-bounded. Fresh sessions per call so a poisoned
+    crumb/cookie state never carries across fetches. Impersonated
+    first (2026-12-17): Yahoo 429s the plain session's crumb flow
+    ("Crumb fetch rate-limited") while the Chrome-impersonating
+    curl_cffi session works — trying the proven-dead transport
+    first just burns a failed crumb fetch on every call.
+    """
+    sessions = []
+    curl = _curl_session(timeout)
+    if curl is not None:
+        sessions.append(curl)
+    sessions.append(_TimeoutSession())
+    return sessions
+
+
 def _yahoo_chain(ticker: str, max_expiries: int) -> dict:
     """Option chain from Yahoo Finance, shaped like the CBOE payload.
 
@@ -166,13 +216,21 @@ def _yahoo_chain(ticker: str, max_expiries: int) -> dict:
     empty expiries immediately). A slow failure is never retried, so a
     bad Yahoo day costs at most ~1 min per ticker, then the tab shows a
     warning / archive fallback instead of hanging.
+
+    Two transports (2026-12-17, mirroring Portfolio Lab 2026-12-14):
+    the first attempt runs yfinance through a Chrome-impersonating
+    curl_cffi session, which gets past Yahoo's rate-limit when the
+    plain session 429s ("Crumb fetch rate-limited" — confirmed live
+    Dec 17 while GEX served the archive snapshot); the plain bounded
+    session is the fallback.
     """
+    sessions = _yahoo_sessions()
     last = None
-    for attempt in range(2):
+    for attempt, sess in enumerate(sessions):
         t0 = time.monotonic()
         try:
             return _yahoo_chain_once(ticker, max_expiries,
-                                     time.monotonic() + 45)
+                                     time.monotonic() + 45, session=sess)
         except Exception as e:  # noqa: BLE001 - retry once if fast, else report
             last = e
             if attempt == 0 and time.monotonic() - t0 < 10:
@@ -182,9 +240,10 @@ def _yahoo_chain(ticker: str, max_expiries: int) -> dict:
     raise RuntimeError(f"Yahoo failed for {ticker}: {last}")
 
 
-def _yahoo_chain_once(ticker: str, max_expiries: int, deadline: float) -> dict:
+def _yahoo_chain_once(ticker: str, max_expiries: int, deadline: float,
+                      session=None) -> dict:
     import yfinance as yf
-    t = yf.Ticker(ticker, session=_TimeoutSession())
+    t = yf.Ticker(ticker, session=session or _TimeoutSession())
     expiries = list(t.options or [])[:max_expiries]
     if not expiries:
         raise RuntimeError(f"Yahoo returned no expiries for {ticker}")
@@ -445,11 +504,35 @@ def gex_chart(g: dict, title: str) -> go.Figure:
                       annotation_position="top", annotation_yshift=-40,
                       annotation_bgcolor="#e74c3c", annotation_font_color="black")
     if g["zero_gamma"] and lo <= g["zero_gamma"] <= hi:
+        # Explicit trace as well as the vline annotation (2026-12-17,
+        # Louis: "add back the gamma flip onto the charts"): the flip
+        # gets a legend entry with its value and a full-height line,
+        # so it cannot be missed or mistaken for a bar edge. Same
+        # convention as before — drawn only when a flip exists and
+        # sits inside the ±8% window.
+        _ymin = min(float(y.min()), 0.0) if len(y) else 0.0
+        _ymax = max(float(y.max()), 0.0) if len(y) else 0.0
+        fig.add_trace(go.Scatter(
+            x=[g["zero_gamma"], g["zero_gamma"]], y=[_ymin, _ymax],
+            mode="lines", name=f"γflip {g['zero_gamma']:.0f}",
+            line=dict(color="#f1c40f", width=2.5, dash="dot"),
+            hovertemplate=f"γflip {g['zero_gamma']:.0f}<extra></extra>"))
         fig.add_vline(x=g["zero_gamma"], line_color="#f1c40f", line_dash="dot",
+                      line_width=2.5,
                       annotation_text=f"γflip {g['zero_gamma']:.0f}",
                       annotation_position="top", annotation_yshift=-60,
                       annotation_bgcolor="#f1c40f", annotation_font_color="black")
+    elif not g["zero_gamma"]:
+        # No flip = cumulative GEX never turns positive (one-signed
+        # total): say so on the chart instead of the line silently
+        # disappearing (2026-12-17).
+        fig.add_annotation(
+            xref="paper", yref="paper", x=0.99, y=0.97,
+            xanchor="right", yanchor="top", showarrow=False,
+            text="γflip: none (one-signed)",
+            bgcolor="#f1c40f", font=dict(color="black", size=11))
     fig.update_layout(title=title, height=420, margin=dict(t=40, b=10),
+                      legend=dict(orientation="h", y=1.08, x=0),
                       xaxis_title=f"Strike (${width} buckets)",
                       yaxis_title="Net GEX ($M per 1-pt move)",
                       bargap=0.15)
