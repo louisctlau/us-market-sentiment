@@ -18,12 +18,12 @@ from src import commentary_v4 as C
 from src import events_v4 as EV
 from src import fedwatch_v5 as F
 from src import fred as FR
-from src import gex_v6 as G
+from src import gex_v7 as G
 from src import glossary_v2 as GL
 from src import sahm as SH
 from src import sentiment_v4 as S
 from src import sentiment_attrib as SA
-from src import earnings_iv_v4 as EIV
+from src import earnings_iv_v5 as EIV
 from src import history as H
 from src.econ_calendar_v3 import fetch_calendar
 from src.data_v4 import (
@@ -378,10 +378,69 @@ def load_gex(etf: str):
 
 @st.cache_data(ttl=900)
 def load_gex_archive(etf: str):
-    # Archive fallback when both live sources fail (Yahoo 429 / CBOE
-    # 403): the archive's latest chain snapshot, same shape as
-    # gex_by_strike plus "as_of". Failures raise, never cached.
+    # Hourly-archive fallback behind the 15-min trimmed feed: the
+    # archive's latest chain snapshot, same shape as gex_by_strike
+    # plus "as_of". Failures raise, never cached.
     return G.gex_from_archive(etf)
+
+
+@st.cache_data(ttl=300)
+def load_gex_feed(etf: str):
+    # 15-min trimmed feed (options-gex-feed repo, VM-fetched) —
+    # primary GEX source since 2026-12-17: Yahoo getcrumb 429s
+    # Streamlit Cloud's shared IP, so cloud live chains are
+    # unreliable. Module-level shared download in gex_v7 (300s);
+    # this cache matches the fragment tick. Failures raise.
+    return G.gex_from_feed(etf)
+
+
+# Live Yahoo is attempted rarely now (feed stale or Refresh) — the
+# cloud IP is crumb-limited and every attempt spends getcrumb.
+_gex_force_live = {"on": False}
+_FEED_FRESH_S = 3600
+
+
+def _feed_age_s(g) -> float | None:
+    fetched = g.get("fetched_at") if g else None
+    if fetched is None:
+        return None
+    return (datetime.now(timezone.utc) - fetched.to_pydatetime()
+            ).total_seconds()
+
+
+def resolve_gex(etf: str):
+    """GEX source order (2026-12-17): 15-min trimmed feed primary
+    while fresh (<=60 min old); live Yahoo only when the feed is
+    stale/missing or Refresh forced it (existing crumb backoff
+    applies); hourly archive second fallback; a stale feed still
+    beats nothing. Returns (dict_or_None, error_or_None)."""
+    feed, feed_err = None, None
+    try:
+        feed = load_gex_feed(etf)
+    except Exception as e:  # noqa: BLE001 - fall through
+        feed_err = str(e)
+    age = _feed_age_s(feed)
+    if feed is not None and not _gex_force_live["on"] and (
+            age is None or age <= _FEED_FRESH_S):
+        return feed, None
+    live_err = None
+    try:
+        return load_gex(etf), None
+    except Exception as e:  # noqa: BLE001 - fallbacks below
+        live_err = str(e)
+    try:
+        arch = load_gex_archive(etf)
+        # Serve whichever snapshot is actually newer.
+        arch_age = _feed_age_s(arch)
+        if feed is not None and (arch_age is None or (
+                age is not None and age <= arch_age)):
+            return feed, live_err
+        return arch, live_err
+    except Exception as e:  # noqa: BLE001 - stale feed last resort
+        if feed is not None:
+            return feed, live_err
+        return None, (f"{live_err} (feed: {feed_err}; "
+                      f"archive: {e})")
 
 
 @st.cache_data(ttl=3600)
@@ -826,16 +885,10 @@ def load_dashboard_state():
                                        else (0.0, "no headlines"))
     # Today-only composite inputs: SPY dealer positioning + Fed stance.
     # Failures degrade to neutral sleeves, never crash the score.
-    try:
-        spy_gex = load_gex("SPY")
-    except Exception:
-        # Live chains fail most days now (Yahoo 429 / CBOE 403) — fall
-        # back to the latest archive snapshot, same as the GEX tab,
-        # so Positioning scores real dealer gamma instead of neutral 50.
-        try:
-            spy_gex = load_gex_archive("SPY")
-        except Exception:
-            spy_gex = None
+    # 15-min trimmed feed primary (live Yahoo rarely, hourly
+    # archive fallback) — same resolver as the GEX tab, so
+    # Positioning scores real dealer gamma instead of neutral 50.
+    spy_gex, _spy_gex_err = resolve_gex("SPY")
     try:
         fed = S.fed_stance(load_fedwatch()["meetings"])
     except Exception:
@@ -931,10 +984,15 @@ with col_btn:
         # Force one live-GEX attempt: backdate failure entries so
         # the backoff window reads expired, count preserved (a
         # repeat failure keeps escalating). The crumb negative-
-        # cache in gex_v6 is deliberately NOT cleared — Refresh
+        # cache in gex_v7 is deliberately NOT cleared — Refresh
         # must not re-burst getcrumb inside a closed window.
         for _etf, (_t, _msg, _n, _r) in list(_gex_fail_cache.items()):
             _gex_fail_cache[_etf] = (_t - _r - 1, _msg, _n, _r)
+        # Refresh is one of the two live-Yahoo triggers (the other
+        # is a stale feed); also drop the module feed cache so the
+        # newest 15-min snapshot is re-downloaded.
+        _gex_force_live["on"] = True
+        G.clear_feed_cache()
         F.clear_failure_cache()
         _fail_cache.clear()
         st.rerun()
@@ -2164,50 +2222,61 @@ def _tab_gex():
     # archive snapshot so the chart still renders, labelled with
     # its snapshot date — only a missing archive leaves "unavailable".
     def _try_gex(etf):
-        try:
-            return etf, load_gex(etf), None
-        except Exception as e:  # noqa: BLE001 - archive fallback below
-            try:
-                return etf, load_gex_archive(etf), str(e)
-            except Exception as e2:  # noqa: BLE001 - surfaced per-ETF below
-                return etf, None, f"{e} (archive: {e2})"
+        g, err = resolve_gex(etf)
+        return etf, g, err
 
     # Sequential, not concurrent (2026-12-17): three simultaneous
     # chain fetches are three simultaneous Yahoo crumb fetches,
     # which is exactly the burst that rate-limits the cloud IP.
-    # With the shared cached crumb in gex_v6 each load is ~1-3s.
+    # With the shared cached crumb in gex_v7 each load is ~1-3s.
     _gex = {}
     for _etf in ("SPY", "QQQ", "IWM"):
         _e, _g, _err = _try_gex(_etf)
         _gex[_e] = (_g, _err)
-    # Chain-data stamp: the caption must state the ACTUAL source serving
-    # these panels. Live dicts carry no "as_of"; archive dicts do
-    # (snapshot date — same wording as the per-ETF labels below).
+    # Chain-data stamp: the caption states the ACTUAL source
+    # serving these panels, with snapshot time ET for feed/archive.
+    _src = {e: (_gex[e][0].get("source") if _gex[e][0] else None)
+            for e in ("SPY", "QQQ", "IWM")}
     _live = [e for e in ("SPY", "QQQ", "IWM")
              if _gex[e][0] is not None and not _gex[e][0].get("as_of")]
+    _feed = {e: (_gex[e][0].get("as_of_label") or _gex[e][0]["as_of"])
+             for e in ("SPY", "QQQ", "IWM") if _src[e] == "feed"}
     _arch = {e: (_gex[e][0].get("as_of_label") or _gex[e][0]["as_of"])
-             for e in ("SPY", "QQQ", "IWM")
-             if _gex[e][0] is not None and _gex[e][0].get("as_of")}
-    _arch_date = (", ".join(sorted({str(d) for d in _arch.values()}))
-                  if _arch else "")
-    if _arch and not _live:
-        _live_err = next((err for _g, err in _gex.values() if err), "")
-        st.caption(f"Chain data: archive snapshot (as of {_arch_date}) "
-                   f"— live chain unavailable; retry backs off "
+             for e in ("SPY", "QQQ", "IWM") if _src[e] == "archive"}
+    _feed_date = ", ".join(sorted({str(d) for d in _feed.values()}))
+    _arch_date = ", ".join(sorted({str(d) for d in _arch.values()}))
+    _live_err = next((err for _g, err in _gex.values() if err), "")
+    if _feed and not _live and not _arch:
+        st.caption(f"Chain data: 15-min trimmed feed snapshot "
+                   f"(as of {_feed_date}) — VM-fetched Yahoo chains, "
+                   f"refreshed every 15 min in market hours; "
+                   f"↻ Refresh reloads and tries live Yahoo once.")
+    elif _live and not _feed and not _arch:
+        st.caption("Chain data: live Yahoo Finance option chains "
+                   "(~15 min delayed), cached up to 15 min — "
+                   "↻ Refresh reloads.")
+    elif _arch and not _live and not _feed:
+        st.caption(f"Chain data: hourly archive snapshot "
+                   f"(as of {_arch_date}) — 15-min feed and live "
+                   f"chain unavailable; live retry backs off "
                    f"(5→30 min), ↻ Refresh forces one attempt."
                    + (f" Live error: {_live_err[:220]}" if _live_err
                       else ""))
-    elif _live and not _arch:
-        st.caption("Chain data: live Yahoo Finance option chains "
-                   "(~15 min delayed), cached up to 15 min — ↻ Refresh reloads.")
-    elif _live and _arch:
-        st.caption(f"Chain data: live Yahoo Finance option chains for "
-                   f"{', '.join(_live)}; {', '.join(_arch)} on the "
-                   f"archive snapshot (as of {_arch_date}). Cached up "
-                   f"to 15 min — ↻ Refresh reloads.")
+    elif _live or _feed or _arch:
+        _parts = []
+        if _live:
+            _parts.append(f"live Yahoo for {', '.join(_live)}")
+        if _feed:
+            _parts.append(f"15-min feed snapshot (as of {_feed_date}) "
+                          f"for {', '.join(_feed)}")
+        if _arch:
+            _parts.append(f"hourly archive snapshot "
+                          f"(as of {_arch_date}) for {', '.join(_arch)}")
+        st.caption("Chain data: " + "; ".join(_parts)
+                   + " — ↻ Refresh reloads.")
     else:
-        st.caption("Chain data unavailable — live chain and archive "
-                   "both failed. ↻ Refresh reloads.")
+        st.caption("Chain data unavailable — feed, live chain and "
+                   "archive all failed. ↻ Refresh reloads.")
     for name, etf in [("S&P 500", "SPY"), ("Nasdaq 100", "QQQ"),
                       ("Russell 2000", "IWM")]:
         g, err = _gex[etf]
@@ -2246,8 +2315,10 @@ def _tab_gex():
         m4.metric("γflip",
                   f"{g['zero_gamma']:.0f}" if g["zero_gamma"] else "—")
         if g.get("as_of"):
-            st.info(f"Live chain unavailable — showing the latest "
-                    f"archive snapshot (as of "
+            _kind = ("15-min trimmed feed snapshot"
+                     if g.get("source") == "feed"
+                     else "hourly archive snapshot")
+            st.info(f"Showing the {_kind} (as of "
                     f"{g.get('as_of_label') or g['as_of']}).")
         st.plotly_chart(G.gex_chart(g, f"{name} — net GEX by strike "
                                       f"({', '.join(g['expiries'])})"),

@@ -14,6 +14,21 @@ server-side fetch (urllib, curl, even a real browser) now gets a 403
 fedwatch and iv_history) so Streamlit Cloud picks up the fresh module
 after the γflip fix; old path deleted from the repo tree in this push.
 
+2026-12-17 (15-min trimmed feed, Louis approved): Yahoo getcrumb
+429s Streamlit Cloud's shared IP even impersonated (confirmed live
+both hosts; Portfolio Lab archive-bound the same hour), so live
+chains from cloud are not reliable. A VM job now fetches
+SPY/QQQ/IWM nearest-3 chains every 15 min in market hours and
+pushes a trimmed CSV (~200 KB) to the options-gex-feed repo (wired
+to no Streamlit app, so pushes redeploy nothing). gex_from_feed
+reads it primary (one shared download, 300s module cache, 15s
+timeout); the hourly full archive is second fallback; live Yahoo
+is attempted only when the feed is stale (>60 min) or on Refresh,
+under the existing crumb discipline. Captions carry the snapshot
+time ET and name the source. Renamed gex_v6 -> gex_v7
+(earnings_iv_v4 -> earnings_iv_v5 imports it); old paths deleted
+in this push.
+
 2026-12-17 (crumb discipline): while the direct crumb is
 negative-cached, the yfinance fallback is skipped entirely — each
 yf attempt is another getcrumb against an already-limited IP
@@ -619,43 +634,59 @@ def _aggregate(contracts: pd.DataFrame, spot: float,
 
 ARCHIVED_CHAIN_URL = ("https://raw.githubusercontent.com/louisctlau/"
                       "asset-mix-dashboard/main/data/latest_gex_chains.csv")
+FEED_CHAIN_URL = ("https://raw.githubusercontent.com/louisctlau/"
+                  "options-gex-feed/main/data/gex_trimmed.csv")
+
+# One shared trimmed-feed download for all three ETFs (the hourly
+# archive path re-downloaded 13.4 MB per ETF). 300s TTL matches the
+# fragment tick; failures are NOT cached, so a transient raw-GitHub
+# error retries next tick instead of pinning the fallback.
+_feed_cache: dict = {"at": 0.0, "df": None}
+_FEED_TTL_S = 300
 
 
-def gex_from_archive(etf: str, n_expiries: int = 3) -> dict:
-    """Per-strike GEX from the latest archive snapshot (the
-    asset-mix repo's data/latest_gex_chains.csv, built by the 17:00
-    archive job from the previous close's full chains).
+def clear_feed_cache() -> None:
+    """Drop the shared feed download (↻ Refresh) so the newest
+    15-min snapshot is re-fetched on next read."""
+    _feed_cache.update(at=0.0, df=None)
 
-    Used when both live sources fail — Yahoo 429s Streamlit Cloud's
-    shared IPs most days now, and CBOE is Cloudflare-blocked — so the
-    GEX charts still render, labelled with their snapshot date.
-    The archive's gamma is model Black-Scholes (r = 5%, same as the
-    archive's other greeks); the live path uses r = 4% — the difference
-    in gamma is negligible. Returns the gex_by_strike shape plus
-    "as_of" (the snapshot date).
-    """
-    import os
-    df = None
-    for src in (ARCHIVED_CHAIN_URL,
-                os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "..", "data", "latest_gex_chains.csv")):
-        try:
-            df = pd.read_csv(src, parse_dates=["snapshot_date", "expiry"])
-            break
-        except Exception:
-            df = None
-    if df is None or df.empty:
-        raise RuntimeError(f"archived chain file unavailable for {etf}")
+
+def _load_feed_frame():
+    import io
+    import time as _time
+    import urllib.request
+    now = _time.monotonic()
+    if (_feed_cache["df"] is not None
+            and now - _feed_cache["at"] < _FEED_TTL_S):
+        return _feed_cache["df"]
+    req = urllib.request.Request(
+        FEED_CHAIN_URL, headers={"User-Agent": "usms-gex-feed"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read()
+    df = pd.read_csv(io.BytesIO(raw),
+                     parse_dates=["snapshot_date", "expiry"])
+    if df.empty:
+        raise RuntimeError("trimmed GEX feed file is empty")
+    _feed_cache.update(at=now, df=df)
+    return df
+
+
+def _gex_from_frame(df: pd.DataFrame, etf: str, n_expiries: int,
+                    source: str) -> dict:
+    """Per-strike GEX from a chain-snapshot frame (trimmed feed or
+    hourly archive — same columns, same math). Returns the
+    gex_by_strike shape plus as_of / as_of_label / source /
+    fetched_at (tz-aware UTC Timestamp or None)."""
     sub = df[df["ticker"].astype(str).str.upper() == etf.upper()].copy()
     if sub.empty:
-        raise RuntimeError(f"{etf} is not in the archived chain file")
+        raise RuntimeError(f"{etf} is not in the {source} chain file")
     as_of = pd.to_datetime(sub["snapshot_date"].iloc[0]).date()
-    # Snapshot time honesty (2026-12-17): the archive is rebuilt
-    # hourly intraday, so "as of <date>" implied a close snapshot
-    # that may be minutes old. fetched_at_utc (per ticker, from
-    # the archive builder) gives the actual snapshot time in ET;
-    # older CSVs without the column fall back to date-only.
+    # Snapshot time honesty (2026-12-17): "as of <date>" implied a
+    # close snapshot that may be minutes old. fetched_at_utc gives
+    # the actual snapshot time in ET; older CSVs without the column
+    # fall back to date-only.
     as_of_label = str(as_of)
+    fetched = None
     if "fetched_at_utc" in sub.columns:
         fetched = pd.to_datetime(sub["fetched_at_utc"], utc=True,
                                  errors="coerce").max()
@@ -663,6 +694,8 @@ def gex_from_archive(etf: str, n_expiries: int = 3) -> dict:
             et = fetched.tz_convert("America/Toronto")
             as_of_label = (f"{et:%b} {et.day}, {et.year} "
                            f"{et.hour % 12 or 12}:{et:%M %p} ET")
+        else:
+            fetched = None
     spot = float(sub["underlying_price"].median())
     rows = []
     for _, row in sub.iterrows():
@@ -680,7 +713,8 @@ def gex_from_archive(etf: str, n_expiries: int = 3) -> dict:
                      "oi": oi,
                      "volume": float(row.get("volume") or 0)})
     if not rows:
-        raise RuntimeError(f"archived chain has no usable OI/gamma for {etf}")
+        raise RuntimeError(f"{source} chain has no usable OI/gamma "
+                           f"for {etf}")
     contracts = pd.DataFrame(rows)
     # Alternate-root rows parse to the same (expiry, strike, side) —
     # keep the most liquid per key, same as the live path.
@@ -691,7 +725,38 @@ def gex_from_archive(etf: str, n_expiries: int = 3) -> dict:
     out["etf"] = etf
     out["as_of"] = as_of
     out["as_of_label"] = as_of_label
+    out["source"] = source
+    out["fetched_at"] = fetched
     return out
+
+
+def gex_from_feed(etf: str, n_expiries: int = 3) -> dict:
+    """GEX from the 15-minute trimmed feed (options-gex-feed repo).
+    Primary source since 2026-12-17: Yahoo getcrumb 429s Streamlit
+    Cloud's shared IP, so a VM job fetches the chains and this reads
+    its snapshot, labelled with the snapshot time ET."""
+    return _gex_from_frame(_load_feed_frame(), etf, n_expiries, "feed")
+
+
+def gex_from_archive(etf: str, n_expiries: int = 3) -> dict:
+    """Per-strike GEX from the hourly archive snapshot (the
+    asset-mix repo's data/latest_gex_chains.csv). Second fallback
+    behind the 15-min trimmed feed. The archive's gamma is model
+    Black-Scholes (r = 5%); the live path uses r = 4% — negligible.
+    """
+    import os
+    df = None
+    for src in (ARCHIVED_CHAIN_URL,
+                os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "..", "data", "latest_gex_chains.csv")):
+        try:
+            df = pd.read_csv(src, parse_dates=["snapshot_date", "expiry"])
+            break
+        except Exception:
+            df = None
+    if df is None or df.empty:
+        raise RuntimeError(f"archived chain file unavailable for {etf}")
+    return _gex_from_frame(df, etf, n_expiries, "archive")
 
 
 def gex_by_strike(etf: str, n_expiries: int = 3) -> dict:

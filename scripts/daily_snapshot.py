@@ -38,14 +38,14 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from src import fedwatch_v5 as F  # noqa: E402
-from src import gex_v6 as G  # noqa: E402
+from src import gex_v7 as G  # noqa: E402
 from src import sentiment_v4 as S  # noqa: E402
 from src.data_v4 import (  # noqa: E402
     CROSS_ASSETS, INDICES, SECTORS, VOL_EXTRA, VOL_MACRO, fetch_all,
     fetch_history,
 )
 from src.earnings import fetch_earnings  # noqa: E402
-from src.earnings_iv_v4 import implied_move, realized_move  # noqa: E402
+from src.earnings_iv_v5 import implied_move, realized_move  # noqa: E402
 from src.news import fetch_headlines, risk_meter  # noqa: E402
 from src.technicals import technical_snapshot  # noqa: E402
 from src.vix_futures import fetch_vix_futures_curve  # noqa: E402
