@@ -14,6 +14,25 @@ server-side fetch (urllib, curl, even a real browser) now gets a 403
 fedwatch and iv_history) so Streamlit Cloud picks up the fresh module
 after the γflip fix; old path deleted from the repo tree in this push.
 
+2026-12-17 (later): impersonated-first via yfinance still served the
+archive snapshot in Streamlit Cloud. Root cause is crumb pressure,
+not the transport: every yfinance Ticker object fetches its own
+cookie+crumb, and this app was generating them in bursts — ~29
+parallel plain-session price downloads (src/data_v2, plain-first),
+3 concurrent GEX loads, and uncached GEX retries from all 10 tab
+fragments — keeping the shared cloud IP crumb-rate-limited (429 on
+getcrumb) so even the impersonated GEX fetch failed. Portfolio Lab
+works in cloud because it makes one impersonated call at a time.
+Fix: the chain fetch now hits Yahoo's v7 options endpoint directly
+through ONE process-wide Chrome-impersonating session with a cached
+crumb (30-min TTL, refreshed on 401, backoff on 429), spot read from
+the same payload (no history call), expiries sequential. yfinance
+impersonated/plain remains as fallback. Companion changes: price
+feed flipped to crumbless chart-API-first (src/data_v3.py), GEX tab
+loads sequential, live-GEX failures negative-cached 120s in app.py.
+Renamed gex_v3 -> gex_v4 (earnings_iv -> earnings_iv_v2 imports it);
+old paths deleted from the repo tree in this push.
+
 2026-12-17: Yahoo chain fetch now runs impersonated-first
 (Chrome-impersonating curl_cffi session, plain bounded session as
 fallback), mirroring Portfolio Lab's Dec 14 fix — the plain session
@@ -42,7 +61,7 @@ interest is prior-day on both sources.
 from __future__ import annotations
 
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -198,6 +217,129 @@ def _yahoo_sessions(timeout: float = 15) -> list:
     return sessions
 
 
+# --- Direct Yahoo options endpoint, one shared impersonated crumb ---
+# yfinance fetches a fresh cookie+crumb per Ticker object; in
+# Streamlit Cloud this app's own burst of crumb fetches (price feed,
+# concurrent GEX loads, fragment retries) keeps the shared IP
+# rate-limited on getcrumb, so per-ticker crumb fetches 429 even
+# impersonated (2026-12-17). One process-wide session + cached crumb
+# means a single getcrumb serves every ticker/expiry for 30 min.
+import threading as _threading
+
+_crumb_lock = _threading.Lock()
+_crumb_state: dict = {"session": None, "crumb": None, "fetched": 0.0}
+_CRUMB_TTL_S = 30 * 60
+
+
+def _shared_crumb(force: bool = False):
+    """(session, crumb) for the direct options endpoint.
+
+    Cached process-wide; refreshed when stale, forced (401), or
+    missing. getcrumb 429s are retried with backoff (5s, 15s) —
+    the rate limit is a burst window, and the old code never
+    retried the impersonated transport at all.
+    """
+    with _crumb_lock:
+        st = _crumb_state
+        if (not force and st["crumb"]
+                and time.monotonic() - st["fetched"] < _CRUMB_TTL_S):
+            return st["session"], st["crumb"]
+        from curl_cffi.requests import Session as _CurlSession
+        sess = _CurlSession(impersonate="chrome")
+        last = None
+        for wait in (0, 5, 15):
+            if wait:
+                time.sleep(wait)
+            try:
+                sess.get("https://fc.yahoo.com", timeout=10)
+                r = sess.get(
+                    "https://query2.finance.yahoo.com/v1/test/getcrumb",
+                    timeout=10)
+                if r.status_code == 200 and r.text.strip():
+                    st.update(session=sess, crumb=r.text.strip(),
+                              fetched=time.monotonic())
+                    return sess, st["crumb"]
+                last = f"getcrumb HTTP {r.status_code}"
+                if r.status_code != 429:
+                    break
+            except Exception as e:  # noqa: BLE001 - retry, then report
+                last = f"{type(e).__name__}: {e}"
+        raise RuntimeError(f"Yahoo crumb fetch failed: {last}")
+
+
+def _yahoo_chain_direct(ticker: str, max_expiries: int) -> dict:
+    """Option chain via Yahoo's v7 options endpoint directly.
+
+    Same return shape as _yahoo_chain_once. One shared crumb for
+    all tickers; spot from the payload's quote (no history call);
+    expiries fetched sequentially. Raises on any failure so the
+    caller falls through to the yfinance transports.
+    """
+    sess, crumb = _shared_crumb()
+    url = f"https://query2.finance.yahoo.com/v7/finance/options/{ticker}"
+    today = datetime.now(ZoneInfo("America/Toronto")).date()
+
+    def _get(params):
+        nonlocal sess, crumb
+        r = sess.get(url, params={**params, "crumb": crumb}, timeout=10)
+        if r.status_code == 401:  # stale crumb: refresh once, retry
+            sess, crumb = _shared_crumb(force=True)
+            r = sess.get(url, params={**params, "crumb": crumb},
+                         timeout=10)
+        if r.status_code != 200:
+            raise RuntimeError(
+                f"Yahoo options HTTP {r.status_code} for {ticker}")
+        result = (r.json().get("optionChain") or {}).get("result") or []
+        if not result:
+            raise RuntimeError(f"Yahoo options empty for {ticker}")
+        return result[0]
+
+    first = _get({})
+    spot = float((first.get("quote") or {}).get("regularMarketPrice") or 0)
+    if not spot:
+        raise RuntimeError(f"Yahoo options no spot for {ticker}")
+    exp_ts = list(first.get("expirationDates") or [])[:max_expiries]
+    if not exp_ts:
+        raise RuntimeError(f"Yahoo options no expiries for {ticker}")
+    options = []
+    for i, ts in enumerate(exp_ts):
+        payload = first if i == 0 else _get({"date": ts})
+        chains = payload.get("options") or []
+        if not chains:
+            continue
+        # Yahoo expiry timestamps are UTC-midnight of the expiry
+        # date; converting in Toronto time shifts them a day early.
+        exp = datetime.fromtimestamp(
+            ts, timezone.utc).strftime("%Y-%m-%d")
+        T = max((date.fromisoformat(exp) - today).days / 365.0,
+                MIN_T_YEARS)
+        for side in ("calls", "puts"):
+            rows = [c for c in (chains[0].get(side) or [])
+                    if c.get("impliedVolatility")
+                    and 0 < float(c["impliedVolatility"]) < 5]
+            if not rows:
+                continue
+            K = np.array([float(c["strike"]) for c in rows])
+            iv = np.array([float(c["impliedVolatility"]) for c in rows])
+            gamma = _bs_gamma(spot, K, T, RISK_FREE, iv)
+            for j, c in enumerate(rows):
+                options.append({
+                    "option": _occ_symbol(ticker, exp, side,
+                                          float(c["strike"])),
+                    "bid": _num(c.get("bid")),
+                    "ask": _num(c.get("ask")),
+                    "volume": _num(c.get("volume")),
+                    "open_interest": _num(c.get("openInterest")),
+                    "iv": float(iv[j]),
+                    "gamma": float(gamma[j]),
+                    "last_trade_price": _num(c.get("lastPrice")),
+                })
+    if not options:
+        raise RuntimeError(
+            f"Yahoo options no usable contracts for {ticker}")
+    return {"spot": spot, "options": options}
+
+
 def _yahoo_chain(ticker: str, max_expiries: int) -> dict:
     """Option chain from Yahoo Finance, shaped like the CBOE payload.
 
@@ -224,8 +366,16 @@ def _yahoo_chain(ticker: str, max_expiries: int) -> dict:
     Dec 17 while GEX served the archive snapshot); the plain bounded
     session is the fallback.
     """
+    # Direct endpoint first (2026-12-17): one shared impersonated
+    # crumb for every ticker, instead of a fresh getcrumb per
+    # yfinance Ticker object — the burst of crumb fetches is what
+    # kept the cloud IP rate-limited. yfinance transports remain
+    # as fallback below.
+    try:
+        return _yahoo_chain_direct(ticker, max_expiries)
+    except Exception as e:  # noqa: BLE001 - fall through to yfinance
+        last = e
     sessions = _yahoo_sessions()
-    last = None
     for attempt, sess in enumerate(sessions):
         t0 = time.monotonic()
         try:

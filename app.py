@@ -14,19 +14,19 @@ from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 from plotly.subplots import make_subplots
 
-from src import commentary_v2 as C
+from src import commentary_v3 as C
 from src import events_v3 as EV
 from src import fedwatch_v4 as F
 from src import fred as FR
-from src import gex_v3 as G
+from src import gex_v4 as G
 from src import glossary_v2 as GL
 from src import sahm as SH
-from src import sentiment_v2 as S
+from src import sentiment_v3 as S
 from src import sentiment_attrib as SA
-from src import earnings_iv as EIV
+from src import earnings_iv_v2 as EIV
 from src import history as H
 from src.econ_calendar_v3 import fetch_calendar
-from src.data_v2 import (
+from src.data_v3 import (
     CROSS_ASSETS,
     DEFENSIVE_SECTORS,
     INDICES,
@@ -261,7 +261,7 @@ def _empty_price_bundle():
 @st.cache_data(ttl=900)
 def load_data():
     # One overall deadline across all groups: the bounded parallel fetch
-    # in src/data_v2.py means a tarpitted Yahoo day costs ~75s once, not
+    # in src/data_v3.py means a tarpitted Yahoo day costs ~75s once, not
     # a hung page. Any empty frame raises _PartialLoadError carrying the
     # partial bundle, so a bad Yahoo minute is rendered (banner +
     # neutral sleeves) but never cached for the 900s TTL.
@@ -332,11 +332,32 @@ def load_calendar():
     return fetch_calendar(), datetime.now(timezone.utc)
 
 
+_gex_fail_cache: dict = {}
+
+
 @st.cache_data(ttl=900)
+def _load_gex_cached(etf: str):
+    return G.gex_by_strike(etf)
+
+
 def load_gex(etf: str):
     # Failures raise instead of being returned: cache_data never caches
     # exceptions, so a stale error string can't persist across deploys.
-    return G.gex_by_strike(etf)
+    # But uncached failures were retried by all 10 tab fragments every
+    # tick, and each retry is a burst of Yahoo crumb fetches — part of
+    # what kept the cloud IP crumb-rate-limited (2026-12-17). Failures
+    # are now negative-cached 120s (same window as _shared_load);
+    # ↻ Refresh clears cache_data and this dict (see button handler).
+    ent = _gex_fail_cache.get(etf)
+    if ent is not None and time.monotonic() - ent[0] < _FAIL_RETRY_S:
+        raise RuntimeError(ent[1])
+    try:
+        out = _load_gex_cached(etf)
+    except Exception as e:
+        _gex_fail_cache[etf] = (time.monotonic(), str(e))
+        raise
+    _gex_fail_cache.pop(etf, None)
+    return out
 
 
 @st.cache_data(ttl=900)
@@ -890,6 +911,7 @@ with col_ts:
 with col_btn:
     if st.button("↻ Refresh", width="stretch"):
         st.cache_data.clear()
+        _gex_fail_cache.clear()
         _fail_cache.clear()
         st.rerun()
 
@@ -2122,13 +2144,18 @@ def _tab_gex():
             return etf, load_gex(etf), None
         except Exception as e:  # noqa: BLE001 - archive fallback below
             try:
-                return etf, load_gex_archive(etf), None
+                return etf, load_gex_archive(etf), str(e)
             except Exception as e2:  # noqa: BLE001 - surfaced per-ETF below
                 return etf, None, f"{e} (archive: {e2})"
 
-    with ThreadPoolExecutor(max_workers=3) as _ex:
-        _gex = {etf: (g, err) for etf, g, err
-                in _ex.map(_try_gex, ["SPY", "QQQ", "IWM"])}
+    # Sequential, not concurrent (2026-12-17): three simultaneous
+    # chain fetches are three simultaneous Yahoo crumb fetches,
+    # which is exactly the burst that rate-limits the cloud IP.
+    # With the shared cached crumb in gex_v4 each load is ~1-3s.
+    _gex = {}
+    for _etf in ("SPY", "QQQ", "IWM"):
+        _e, _g, _err = _try_gex(_etf)
+        _gex[_e] = (_g, _err)
     # Chain-data stamp: the caption must state the ACTUAL source serving
     # these panels. Live dicts carry no "as_of"; archive dicts do
     # (snapshot date — same wording as the per-ETF labels below).
@@ -2139,9 +2166,12 @@ def _tab_gex():
     _arch_date = (", ".join(sorted({str(d) for d in _arch.values()}))
                   if _arch else "")
     if _arch and not _live:
+        _live_err = next((err for _g, err in _gex.values() if err), "")
         st.caption(f"Chain data: archive snapshot (as of {_arch_date}) "
                    f"— live chain unavailable, retries every 5 min. "
-                   f"↻ Refresh reloads.")
+                   f"↻ Refresh reloads."
+                   + (f" Live error: {_live_err[:220]}" if _live_err
+                      else ""))
     elif _live and not _arch:
         st.caption("Chain data: live Yahoo Finance option chains "
                    "(~15 min delayed), cached up to 15 min — ↻ Refresh reloads.")

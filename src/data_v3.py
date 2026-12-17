@@ -1,5 +1,14 @@
 """Market data fetching via Yahoo Finance (free, no API key).
 
+Transport order flipped 2026-12-17: the crumbless chart API with
+Chrome impersonation now runs FIRST and plain yfinance is the
+fallback. Plain-first meant ~29 parallel yf.download calls each
+fetching its own Yahoo cookie+crumb; that burst keeps Streamlit
+Cloud's shared IP crumb-rate-limited (429 on getcrumb), which then
+also killed the GEX tab's impersonated chain fetch. The chart API
+needs no crumb at all. Renamed data_v2 -> data_v3 (commentary_v3 /
+sentiment_v3 import it); old paths deleted in this push.
+
 Bounded two-transport fetch (2026-12-12): this was the last unbounded
 Yahoo path — a bare yf.download() per ticker, ~38 sequential calls in
 load_data(), so a tarpitted Yahoo response could hang the whole page
@@ -83,7 +92,7 @@ class _TimeoutSession(requests.Session):
     """requests session with a per-request timeout. yfinance passes no
     timeout of its own on some paths, so a tarpitted Yahoo request can
     hang a tab indefinitely; every Yahoo call through this session is
-    capped. Same pattern as src/gex_v2.py."""
+    capped. Same pattern as src/gex_v4.py."""
 
     def __init__(self, timeout: float = 15):
         super().__init__()
@@ -166,8 +175,13 @@ def fetch_history(ticker: str, period: str = "1y",
 
     if remaining() <= 0:
         return pd.DataFrame()
+    # Chart API first (2026-12-17): crumbless + impersonated, so a
+    # 29-ticker parallel load generates zero getcrumb fetches.
+    # Plain yfinance (fresh crumb per call, 429-prone in cloud) is
+    # only the fallback.
     try:
-        df = _fetch_yfinance(ticker, period, max(1.0, min(15.0, remaining())))
+        df = _fetch_chart_api(ticker, period,
+                              max(1.0, min(20.0, remaining())))
         if not df.empty:
             return df
     except Exception:
@@ -175,8 +189,8 @@ def fetch_history(ticker: str, period: str = "1y",
     if remaining() <= 3:
         return pd.DataFrame()
     try:
-        return _fetch_chart_api(ticker, period,
-                                max(1.0, min(20.0, remaining())))
+        return _fetch_yfinance(ticker, period,
+                               max(1.0, min(15.0, remaining())))
     except Exception:
         return pd.DataFrame()
 

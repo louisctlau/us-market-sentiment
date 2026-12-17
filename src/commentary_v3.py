@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .data_v2 import pct_change
+from .data_v3 import pct_change
 from .technicals import ordinal, sma
 
 
