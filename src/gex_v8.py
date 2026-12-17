@@ -620,16 +620,45 @@ def _aggregate(contracts: pd.DataFrame, spot: float,
     # flip at all (dealers short gamma at every strike). (Dec 10, 2026:
     # the old first-crossing rule put NVDA's flip at $80, 37% below
     # spot, on a $0.007M wobble against a -$52M total.)
-    neg = cumsum < 0
+    # Materiality (Dec 17, 2026): the same tail noise in the other
+    # direction — cumulative GEX at deep strikes was -$0.0001M (an
+    # epsilon from far-OTM puts) before turning positive, so the
+    # "last negative strike" printed as flip 325 on SPY spot 715.
+    # Dealers were long gamma at every strike that matters; there is
+    # no meaningful flip. Require the negative excursion to exceed
+    # max($1M, 1% of gross |GEX|) before a flip exists. Convention
+    # otherwise unchanged [gex-v5]: first 3 expiries, OI>0, gamma>0,
+    # calls + / puts -, flip = last materially-negative strike.
+    gross = float(piv["net_gex"].abs().sum())
+    neg = cumsum < -max(1.0, 0.01 * gross)
     if bool(neg.iloc[-1]) or not bool(neg.any()):
         zero_gamma = None
+        flip_state = "none_short" if total_net < 0 else "none_long"
     else:
         zero_gamma = float(neg[neg].index.max())
+        if zero_gamma < spot * 0.92:
+            flip_state = "below_band"
+        elif zero_gamma > spot * 1.08:
+            flip_state = "above_band"
+        else:
+            flip_state = "in_band"
 
     return {"spot": spot, "expiries": expiries,
             "strikes": piv.reset_index(), "total_net": total_net,
             "call_wall": call_wall, "put_wall": put_wall,
-            "zero_gamma": zero_gamma}
+            "zero_gamma": zero_gamma, "flip_state": flip_state}
+
+
+def flip_label(g: dict) -> str:
+    """γflip metric text. A material flip outside the ±8% chart band
+    is not shown as a plain level (it reads as nonsense next to
+    spot); the value stays in the chart annotation / read line."""
+    zg = g.get("zero_gamma")
+    if not zg:
+        return "—"
+    if g.get("flip_state") in ("below_band", "above_band"):
+        return "— (outside ±8%)"
+    return f"{zg:.0f}"
 
 
 ARCHIVED_CHAIN_URL = ("https://raw.githubusercontent.com/louisctlau/"
@@ -849,14 +878,22 @@ def gex_chart(g: dict, title: str) -> go.Figure:
                       annotation_text=f"γflip {g['zero_gamma']:.0f}",
                       annotation_position="top", annotation_yshift=-60,
                       annotation_bgcolor="#f1c40f", annotation_font_color="black")
-    elif not g["zero_gamma"]:
-        # No flip = cumulative GEX never turns positive (one-signed
-        # total): say so on the chart instead of the line silently
-        # disappearing (2026-12-17).
+    else:
+        # No in-band line: say why on the chart instead of the line
+        # silently disappearing (2026-12-17). A material flip outside
+        # the ±8% band keeps its value here; no material flip means
+        # dealers are one-signed across strikes that matter.
+        _state = g.get("flip_state")
+        if g["zero_gamma"] and _state in ("below_band", "above_band"):
+            _txt = f"γflip {g['zero_gamma']:.0f} (outside ±8%)"
+        elif _state == "none_long":
+            _txt = "γflip: none (long gamma throughout)"
+        else:
+            _txt = "γflip: none (one-signed)"
         fig.add_annotation(
             xref="paper", yref="paper", x=0.99, y=0.97,
             xanchor="right", yanchor="top", showarrow=False,
-            text="γflip: none (one-signed)",
+            text=_txt,
             bgcolor="#f1c40f", font=dict(color="black", size=11))
     fig.update_layout(title=title, height=420, margin=dict(t=40, b=10),
                       legend=dict(orientation="h", y=1.08, x=0),
@@ -872,6 +909,14 @@ def gex_read(g: dict) -> str:
     tone = ("dealers long gamma — moves tend to be dampened/pinned"
             if t > 0 else
             "dealers short gamma — moves tend to be amplified")
-    zg = (f" γflip at {g['zero_gamma']:.0f}: below it, dealers are "
-          f"short gamma and moves can accelerate." if g["zero_gamma"] else "")
+    if g["zero_gamma"] and g.get("flip_state") == "in_band":
+        zg = (f" γflip at {g['zero_gamma']:.0f}: below it, dealers are "
+              f"short gamma and moves can accelerate.")
+    elif g["zero_gamma"]:
+        zg = (f" γflip at {g['zero_gamma']:.0f} sits outside the ±8% "
+              f"chart band.")
+    elif g.get("flip_state") == "none_long":
+        zg = " No γflip: dealers are long gamma across strikes."
+    else:
+        zg = ""
     return f"Net GEX ${t:+.0f}M/pt — {tone}.{zg}"

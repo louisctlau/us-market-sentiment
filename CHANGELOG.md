@@ -1,3 +1,10 @@
+## 2026-12-17 (γflip materiality) — epsilon tail no longer prints as a flip level
+
+- Live-verified trimmed feed showed SPY γflip 325 / QQQ 320 against spot ~715/663, no line drawn (outside ±8%, correct) but the metric read as nonsense. Diagnosis on the 12:25 ET feed snapshot: cumulative GEX at deep strikes was -$0.0001M (SPY) / -$0.00002M (QQQ) — an epsilon from far-OTM puts — before turning positive, so "last negative strike" landed in the far tail. Not 0DTE gamma params (feed r=5% vs live 4%, 0DTE T floor 0.5d vs 0.25d are second-order; nets matched live) and not strike truncation: dealers were long gamma at every strike that matters (cumulative +$1.7M already at 0.92×spot SPY). Excluding 0DTE, QQQ flip would be 662 and SPY none — but [gex-v5] includes nearest-3, so that stays.
+- Fix (`src/gex_v8.py`, method change stated plainly): a flip now requires the negative cumulative excursion to exceed max($1M, 1% of gross |GEX|); below that there is no flip and the chart/metric say so ("γflip: none (long gamma throughout)" vs "(one-signed)" for short). A material flip outside the ±8% band shows metric "— (outside ±8%)" with the value kept in the chart annotation and read line. Convention otherwise unchanged [gex-v5].
+- Modules renamed gex_v7→gex_v8, earnings_iv_v5→earnings_iv_v6 (relative imports grepped; old paths deleted in this push).
+- Verified locally on the current feed file: SPY spot 715.20 net +$311M flip none (long throughout), QQQ 662.80 +$395M none, IWM 263.94 -$855M none (one-signed); synthetic below-band/in-band flips label correctly; compile clean. Live cloud verification pending after push.
+
 ## 2026-12-17 (15-min trimmed GEX feed) — feed primary, live Yahoo rarely
 
 - Louis approved the trimmed-feed option after live verification showed Yahoo getcrumb 429 on both hosts from Streamlit Cloud's shared IP (Portfolio Lab archive-bound the same hour): cloud live chains are not reliable, the VM's IP works.

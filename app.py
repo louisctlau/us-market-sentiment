@@ -18,12 +18,12 @@ from src import commentary_v4 as C
 from src import events_v4 as EV
 from src import fedwatch_v5 as F
 from src import fred as FR
-from src import gex_v7 as G
+from src import gex_v8 as G
 from src import glossary_v2 as GL
 from src import sahm as SH
 from src import sentiment_v4 as S
 from src import sentiment_attrib as SA
-from src import earnings_iv_v5 as EIV
+from src import earnings_iv_v6 as EIV
 from src import history as H
 from src.econ_calendar_v3 import fetch_calendar
 from src.data_v4 import (
@@ -389,7 +389,7 @@ def load_gex_feed(etf: str):
     # 15-min trimmed feed (options-gex-feed repo, VM-fetched) —
     # primary GEX source since 2026-12-17: Yahoo getcrumb 429s
     # Streamlit Cloud's shared IP, so cloud live chains are
-    # unreliable. Module-level shared download in gex_v7 (300s);
+    # unreliable. Module-level shared download in gex_v8 (300s);
     # this cache matches the fragment tick. Failures raise.
     return G.gex_from_feed(etf)
 
@@ -984,7 +984,7 @@ with col_btn:
         # Force one live-GEX attempt: backdate failure entries so
         # the backoff window reads expired, count preserved (a
         # repeat failure keeps escalating). The crumb negative-
-        # cache in gex_v7 is deliberately NOT cleared — Refresh
+        # cache in gex_v8 is deliberately NOT cleared — Refresh
         # must not re-burst getcrumb inside a closed window.
         for _etf, (_t, _msg, _n, _r) in list(_gex_fail_cache.items()):
             _gex_fail_cache[_etf] = (_t - _r - 1, _msg, _n, _r)
@@ -2228,7 +2228,7 @@ def _tab_gex():
     # Sequential, not concurrent (2026-12-17): three simultaneous
     # chain fetches are three simultaneous Yahoo crumb fetches,
     # which is exactly the burst that rate-limits the cloud IP.
-    # With the shared cached crumb in gex_v7 each load is ~1-3s.
+    # With the shared cached crumb in gex_v8 each load is ~1-3s.
     _gex = {}
     for _etf in ("SPY", "QQQ", "IWM"):
         _e, _g, _err = _try_gex(_etf)
@@ -2312,8 +2312,7 @@ def _tab_gex():
                   f"{g['put_wall']:.0f}" if g["put_wall"] else "—")
         m3.metric("Call wall (resistance)",
                   f"{g['call_wall']:.0f}" if g["call_wall"] else "—")
-        m4.metric("γflip",
-                  f"{g['zero_gamma']:.0f}" if g["zero_gamma"] else "—")
+        m4.metric("γflip", G.flip_label(g))
         if g.get("as_of"):
             _kind = ("15-min trimmed feed snapshot"
                      if g.get("source") == "feed"
