@@ -1,13 +1,23 @@
 """Market data fetching via Yahoo Finance (free, no API key).
 
+Plain-fallback gate (2026-12-17, crumb discipline): the chart API
+was verified locally to cover all 38 price-feed symbols, so plain
+yfinance (a fresh getcrumb per call) is now a gated last resort —
+only for tickers the chart API returned empty for, at most 3
+attempts per load, and never inside a Yahoo-hostile window (a
+chart-API 429, or >3 empties in one load, marks 10 min hostile:
+that is an outage/rate-limit, and plain attempts then only add
+crumb pressure that also blocks the GEX tab's recovery). Renamed
+data_v3 -> data_v4 (commentary_v4 / sentiment_v4 import it).
+
 Transport order flipped 2026-12-17: the crumbless chart API with
 Chrome impersonation now runs FIRST and plain yfinance is the
 fallback. Plain-first meant ~29 parallel yf.download calls each
 fetching its own Yahoo cookie+crumb; that burst keeps Streamlit
 Cloud's shared IP crumb-rate-limited (429 on getcrumb), which then
 also killed the GEX tab's impersonated chain fetch. The chart API
-needs no crumb at all. Renamed data_v2 -> data_v3 (commentary_v3 /
-sentiment_v3 import it); old paths deleted in this push.
+needs no crumb at all. Renamed data_v2 -> data_v3 at the time; old paths deleted in
+that push.
 
 Bounded two-transport fetch (2026-12-12): this was the last unbounded
 Yahoo path — a bare yf.download() per ticker, ~38 sequential calls in
@@ -92,7 +102,7 @@ class _TimeoutSession(requests.Session):
     """requests session with a per-request timeout. yfinance passes no
     timeout of its own on some paths, so a tarpitted Yahoo request can
     hang a tab indefinitely; every Yahoo call through this session is
-    capped. Same pattern as src/gex_v4.py."""
+    capped. Same pattern as src/gex_v6.py."""
 
     def __init__(self, timeout: float = 15):
         super().__init__()
@@ -134,7 +144,7 @@ def _fetch_yfinance(ticker: str, period: str, timeout: float) -> pd.DataFrame:
 def _fetch_chart_api(ticker: str, period: str, timeout: float) -> pd.DataFrame:
     """Second transport: Yahoo chart API with Chrome impersonation — the
     path that still answers when yfinance's session is rate-limited
-    (HTTP 429), same as fedwatch_v3._fetch_zq. OHLC is adjusted by the
+    (HTTP 429), same as fedwatch_v5._fetch_zq. OHLC is adjusted by the
     adjclose/close ratio to match yfinance auto_adjust=True."""
     from curl_cffi import requests as _rq
     r = _rq.get(
@@ -161,6 +171,60 @@ def _fetch_chart_api(ticker: str, period: str, timeout: float) -> pd.DataFrame:
     return _clean(df)
 
 
+# --- plain-fallback gate (2026-12-17, crumb discipline) ---
+# Plain yfinance fetches a fresh Yahoo crumb per call. The chart API
+# covers every symbol this feed loads (verified locally Dec 17: all
+# 38), so plain is a gated last resort: only when the chart API
+# returned empty for that ticker, at most _PLAIN_FALLBACK_CAP
+# attempts per fetch_all load, and never inside a Yahoo-hostile
+# window — a chart-API 429 or a load with >cap empties marks the
+# window, because plain attempts during an outage/rate-limit only
+# add crumb pressure that also blocks the GEX tab's recovery.
+_PLAIN_FALLBACK_CAP = 3
+_HOSTILE_WINDOW_S = 600
+_hostile_until = 0.0
+
+
+def _mark_hostile() -> None:
+    global _hostile_until
+    _hostile_until = max(_hostile_until,
+                         time.monotonic() + _HOSTILE_WINDOW_S)
+
+
+def _hostile() -> bool:
+    return time.monotonic() < _hostile_until
+
+
+def _fetch_chart_only(ticker: str, period: str,
+                      deadline: float | None) -> pd.DataFrame:
+    """Chart-API attempt only; empty frame on any failure. A 429
+    marks the Yahoo-hostile window (see gate note above)."""
+    remaining = 15.0 if deadline is None else deadline - time.monotonic()
+    if remaining <= 0:
+        return pd.DataFrame()
+    try:
+        return _fetch_chart_api(ticker, period,
+                                max(1.0, min(20.0, remaining)))
+    except Exception as e:  # noqa: BLE001 - empty; gate decides fallback
+        if "429" in str(e):
+            _mark_hostile()
+        return pd.DataFrame()
+
+
+def _fetch_plain_gated(ticker: str, period: str,
+                       deadline: float | None) -> pd.DataFrame:
+    """Plain yfinance attempt, subject to the hostile-window gate.
+    Callers enforce the per-load cap."""
+    remaining = 15.0 if deadline is None else deadline - time.monotonic()
+    if remaining <= 3 or _hostile():
+        return pd.DataFrame()
+    try:
+        return _fetch_yfinance(ticker, period,
+                               max(1.0, min(15.0, remaining)))
+    except Exception:  # noqa: BLE001 - empty; caller sees the gap
+        return pd.DataFrame()
+
+
 def fetch_history(ticker: str, period: str = "1y",
                   deadline: float | None = None) -> pd.DataFrame:
     """Daily OHLCV with a flat DatetimeIndex and lowercase columns.
@@ -169,30 +233,13 @@ def fetch_history(ticker: str, period: str = "1y",
     deadline exceeded) returns an empty DataFrame. Callers must tolerate
     empties — see load_data() in app.py and the guards in sentiment.py.
     `deadline` is a time.monotonic() timestamp bounding both transports.
+    Chart API first (crumbless); plain yfinance only when the chart
+    API returned empty and Yahoo is not in a hostile window.
     """
-    def remaining() -> float:
-        return 15.0 if deadline is None else deadline - time.monotonic()
-
-    if remaining() <= 0:
-        return pd.DataFrame()
-    # Chart API first (2026-12-17): crumbless + impersonated, so a
-    # 29-ticker parallel load generates zero getcrumb fetches.
-    # Plain yfinance (fresh crumb per call, 429-prone in cloud) is
-    # only the fallback.
-    try:
-        df = _fetch_chart_api(ticker, period,
-                              max(1.0, min(20.0, remaining())))
-        if not df.empty:
-            return df
-    except Exception:
-        pass
-    if remaining() <= 3:
-        return pd.DataFrame()
-    try:
-        return _fetch_yfinance(ticker, period,
-                               max(1.0, min(15.0, remaining())))
-    except Exception:
-        return pd.DataFrame()
+    df = _fetch_chart_only(ticker, period, deadline)
+    if not df.empty:
+        return df
+    return _fetch_plain_gated(ticker, period, deadline)
 
 
 def fetch_all(tickers: dict[str, str], period: str = "1y",
@@ -204,26 +251,48 @@ def fetch_all(tickers: dict[str, str], period: str = "1y",
     tickers unfinished at the deadline come back empty. Their threads
     are bounded by the per-request timeouts and are not joined, so a
     tarpitted Yahoo day costs the deadline, not a hang.
+
+    Two phases (2026-12-17): crumbless chart API for every ticker,
+    then plain yfinance for at most _PLAIN_FALLBACK_CAP of the
+    empties — and none at all when the empties look like an outage
+    (>cap) or a hostile window is active. A load can therefore
+    generate at most 3 getcrumb fetches, usually zero.
     """
     if deadline is None:
         deadline = time.monotonic() + 90
     out: dict[str, pd.DataFrame] = {name: pd.DataFrame() for name in tickers}
     if not tickers:
         return out
-    pool = ThreadPoolExecutor(max_workers=min(max_workers, len(tickers)))
-    try:
-        futs = {pool.submit(fetch_history, t, period, deadline): name
-                for name, t in tickers.items()}
+
+    def _run(fn, items):
+        pool = ThreadPoolExecutor(max_workers=min(max_workers, len(items)))
         try:
-            for fut in as_completed(futs, timeout=max(0.0, deadline - time.monotonic())):
-                try:
-                    out[futs[fut]] = fut.result()
-                except Exception:  # belt-and-braces; fetch_history swallows
-                    out[futs[fut]] = pd.DataFrame()
-        except TimeoutError:
-            pass  # unfinished tickers stay empty; caller sees the gaps
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+            futs = {pool.submit(fn, t, period, deadline): name
+                    for name, t in items}
+            try:
+                for fut in as_completed(
+                        futs, timeout=max(0.0, deadline - time.monotonic())):
+                    try:
+                        out[futs[fut]] = fut.result()
+                    except Exception:  # belt-and-braces; fetchers swallow
+                        out[futs[fut]] = pd.DataFrame()
+            except TimeoutError:
+                pass  # unfinished tickers stay empty; caller sees the gaps
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    _run(_fetch_chart_only, list(tickers.items()))
+    empties = [(name, t) for name, t in tickers.items() if out[name].empty]
+    if not empties:
+        return out
+    if len(empties) > _PLAIN_FALLBACK_CAP:
+        # Many empties at once = Yahoo outage/rate-limit, not bad
+        # tickers. Plain attempts would only add crumb pressure.
+        _mark_hostile()
+        return out
+    if _hostile():
+        return out
+    _run(_fetch_plain_gated, empties[:_PLAIN_FALLBACK_CAP])
     return out
 
 

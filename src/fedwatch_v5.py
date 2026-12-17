@@ -12,6 +12,17 @@ Method (CME FedWatch-style, futures-implied):
 
 Data: Yahoo Finance (ZQ futures), FRED DFF (effective fed funds rate).
 Educational — not investment advice.
+
+2026-12-17 (crumb discipline): ZQ fetches run chart-API-first
+(crumbless, Chrome impersonation — same order as src/data_v4.py),
+plain yfinance only as fallback, because every plain yf.Ticker
+call fetches its own Yahoo crumb and this tab's 6 plain-first
+calls per load added to the crumb pressure rate-limiting the
+cloud IP (which also killed the GEX tab). Both-transport failures
+are negative-cached process-wide for 15 min so fragment ticks
+stop re-bursting a dead feed; the last-good snapshot serves
+meanwhile and ↻ Refresh clears the negative cache for one retry.
+Renamed fedwatch_v4 -> fedwatch_v5 (events_v4 imports it).
 """
 from __future__ import annotations
 
@@ -77,7 +88,7 @@ class _TimeoutSession(requests.Session):
     """requests session with a per-request timeout. yfinance passes no
     timeout of its own, so a tarpitted Yahoo request can hang a tab
     indefinitely; every Yahoo call through this session is capped.
-    Same pattern as src/gex.py."""
+    Same pattern as src/gex_v6.py."""
 
     def request(self, *args, **kwargs):
         kwargs.setdefault("timeout", 15)
@@ -97,7 +108,7 @@ def manual_constants_warning(today: date) -> str | None:
     return (f"⚠️ Fed Watch manual constants may be stale: the "
             f"{max(passed):%b %d, %Y} FOMC meeting has passed, but "
             f"LAST_DECISION still records {LAST_DECISION['date']:%b %d, %Y} "
-            f"— TARGET_RANGE, LAST_DECISION (src/fedwatch_v4.py) and the "
+            f"— TARGET_RANGE, LAST_DECISION (src/fedwatch_v5.py) and the "
             f"glossary target-range line need updating before the range "
             f"shown here can be trusted.")
 
@@ -179,65 +190,36 @@ def _fetch_dff() -> tuple[float, date]:
     return float(last["DFF"]), last.name.date()
 
 
-def _fetch_zq(ticker: str) -> float:
-    # Bounded (2026-12-04): a bare yf.Ticker(...).history() passes no
-    # timeout of its own, so a tarpitted Yahoo request hung the whole
-    # Fed Watch tab (and the main script's fed sleeve) for minutes with
-    # no charts and no warning. Same _TimeoutSession pattern as gex.py.
-    # Second transport: yfinance's session is the one Yahoo rate-limits
-    # (HTTP 429) while the chart API with chrome impersonation answers —
-    # the same two-transport pattern as _fetch_fred_series_once.
-    last_exc: Exception | None = None
-    try:
-        h = yf.Ticker(ticker, session=_TimeoutSession()).history(
-            period="5d", auto_adjust=False)
-        if h.empty:
-            raise RuntimeError(f"no ZQ data for {ticker}")
-        return float(h["Close"].iloc[-1])
-    except Exception as e:  # noqa: BLE001 - fall through to chart API
-        last_exc = e
-    try:
-        from curl_cffi import requests as _rq
-        r = _rq.get(
-            f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}"
-            "?range=5d&interval=1d",
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=20, impersonate="chrome")
-        r.raise_for_status()
-        closes = (r.json()["chart"]["result"][0]["indicators"]["quote"][0]
-                  ["close"])
-        closes = [c for c in closes if c is not None]
-        if not closes:
-            raise RuntimeError(f"no ZQ data for {ticker}")
-        return float(closes[-1])
-    except Exception as e:  # noqa: BLE001 - both transports failed
-        last_exc = e
-    raise RuntimeError(f"no ZQ data for {ticker}: {last_exc}")
+# --- ZQ fetch: chart-API-first, plain fallback, negative cache ---
+# (2026-12-17, crumb discipline.) Plain yfinance fetches a fresh
+# Yahoo crumb per Ticker object; chart-API-first (crumbless) means
+# a normal Fed Watch load generates zero getcrumb fetches. A
+# both-transport failure is negative-cached for 15 min so the
+# 5-min fragment ticks don't each re-burst a dead/rate-limited
+# feed; ↻ Refresh clears it (clear_failure_cache).
+_ZQ_FAIL_TTL_S = 900
+_zq_fail_cache: dict = {}
 
 
-def _fetch_zq_history(ticker: str, days: int) -> pd.Series:
-    """Daily ZQ closes for the lookback window, yfinance first with the
-    Yahoo chart API (chrome impersonation) as a second transport — the
-    same two-transport pattern as _fetch_zq. History had yfinance only,
-    so a Yahoo 429 silently dropped every 90-day history chart from the
-    tab (Dec 9, 2026: live tab showed no history chart at all).
-    Returns a Series indexed by naive normalized dates."""
-    try:
-        h = yf.Ticker(ticker, session=_TimeoutSession()).history(
-            period=f"{days + 15}d", auto_adjust=False)
-        if not h.empty:
-            h.index = h.index.tz_localize(None).normalize()
-            return h["Close"]
-    except Exception:
-        pass
+def clear_failure_cache() -> None:
+    """Drop ZQ failure negative-cache entries (↻ Refresh)."""
+    _zq_fail_cache.clear()
+
+
+def _zq_cached_failure(key) -> str | None:
+    ent = _zq_fail_cache.get(key)
+    if ent is not None and time.monotonic() - ent[0] < _ZQ_FAIL_TTL_S:
+        return ent[1]
+    return None
+
+
+def _fetch_zq_chart(ticker: str, params: str) -> pd.Series:
+    """ZQ closes via Yahoo's chart API with Chrome impersonation
+    (crumbless). Series indexed by naive normalized dates."""
     from curl_cffi import requests as _rq
-    import datetime as _dt
-    end = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=1)
-    start = end - _dt.timedelta(days=days + 30)
     r = _rq.get(
         f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}"
-        f"?period1={int(start.timestamp())}"
-        f"&period2={int(end.timestamp())}&interval=1d",
+        f"?{params}",
         headers={"User-Agent": "Mozilla/5.0"},
         timeout=20, impersonate="chrome")
     r.raise_for_status()
@@ -246,8 +228,70 @@ def _fetch_zq_history(ticker: str, days: int) -> pd.Series:
     idx = pd.to_datetime(result["timestamp"], unit="s").normalize()
     s = pd.Series(closes, index=idx).dropna()
     if s.empty:
-        raise RuntimeError(f"no ZQ history for {ticker}")
+        raise RuntimeError(f"no ZQ data for {ticker}")
     return s
+
+
+def _fetch_zq_plain(ticker: str, period: str) -> pd.Series:
+    """ZQ closes via plain yfinance (bounded session). Fallback
+    only — each call fetches its own Yahoo crumb."""
+    h = yf.Ticker(ticker, session=_TimeoutSession()).history(
+        period=period, auto_adjust=False)
+    if h.empty:
+        raise RuntimeError(f"no ZQ data for {ticker}")
+    h.index = h.index.tz_localize(None).normalize()
+    return h["Close"]
+
+
+def _fetch_zq_series(ticker: str, chart_params: str, plain_period: str,
+                     key) -> pd.Series:
+    cached = _zq_cached_failure(key)
+    if cached is not None:
+        raise RuntimeError(
+            f"no ZQ data for {ticker} (negative-cached): {cached}")
+    errors = []
+    try:
+        out = _fetch_zq_chart(ticker, chart_params)
+        _zq_fail_cache.pop(key, None)
+        return out
+    except Exception as e:  # noqa: BLE001 - fall through to plain
+        errors.append(f"chart: {type(e).__name__}: {e}")
+    try:
+        out = _fetch_zq_plain(ticker, plain_period)
+        _zq_fail_cache.pop(key, None)
+        return out
+    except Exception as e:  # noqa: BLE001 - both transports failed
+        errors.append(f"plain: {type(e).__name__}: {e}")
+    msg = "; ".join(errors)
+    _zq_fail_cache[key] = (time.monotonic(), msg)
+    raise RuntimeError(f"no ZQ data for {ticker}: {msg}")
+
+
+def _fetch_zq(ticker: str) -> float:
+    # Bounded (2026-12-04): a bare yf.Ticker(...).history() passes no
+    # timeout of its own, so a tarpitted Yahoo request hung the whole
+    # Fed Watch tab (and the main script's fed sleeve) for minutes with
+    # no charts and no warning. Chart-API-first since 2026-12-17
+    # (crumb discipline — see block comment above).
+    s = _fetch_zq_series(ticker, "range=5d&interval=1d", "5d",
+                         ("live", ticker))
+    return float(s.iloc[-1])
+
+
+def _fetch_zq_history(ticker: str, days: int) -> pd.Series:
+    """Daily ZQ closes for the lookback window, chart API first with
+    plain yfinance as fallback (2026-12-17; history had yfinance
+    first, so a Yahoo 429 silently dropped every 90-day history
+    chart from the tab — Dec 9, 2026 — and each call burned a
+    crumb). Returns a Series indexed by naive normalized dates."""
+    import datetime as _dt
+    end = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=1)
+    start = end - _dt.timedelta(days=days + 30)
+    return _fetch_zq_series(
+        ticker,
+        f"period1={int(start.timestamp())}"
+        f"&period2={int(end.timestamp())}&interval=1d",
+        f"{days + 15}d", ("history", ticker, days))
 
 
 def _split_buckets(move_bp: float) -> dict[int, float]:

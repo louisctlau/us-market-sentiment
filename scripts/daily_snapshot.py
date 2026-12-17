@@ -8,7 +8,7 @@ appends one record to data/history.json (idempotent per date), maintains
 the earnings implied-move scorecard, then pushes via gh_push_usms.py.
 
 FRED inputs (DGS2 / UNRATE / BAMLH0A0HYM2) come from the keyless
-fredgraph CSV endpoint — the same trick src/fedwatch_v4.py uses — because
+fredgraph CSV endpoint — the same trick src/fedwatch_v5.py uses — because
 no FRED_API_KEY exists in this environment. If a fredgraph fetch fails,
 that sleeve input is simply absent (the scorers degrade to neutral),
 exactly as in the app.
@@ -37,15 +37,15 @@ os.chdir(ROOT)
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from src import fedwatch_v4 as F  # noqa: E402
-from src import gex_v5 as G  # noqa: E402
-from src import sentiment_v3 as S  # noqa: E402
-from src.data_v3 import (  # noqa: E402
+from src import fedwatch_v5 as F  # noqa: E402
+from src import gex_v6 as G  # noqa: E402
+from src import sentiment_v4 as S  # noqa: E402
+from src.data_v4 import (  # noqa: E402
     CROSS_ASSETS, INDICES, SECTORS, VOL_EXTRA, VOL_MACRO, fetch_all,
     fetch_history,
 )
 from src.earnings import fetch_earnings  # noqa: E402
-from src.earnings_iv_v3 import implied_move, realized_move  # noqa: E402
+from src.earnings_iv_v4 import implied_move, realized_move  # noqa: E402
 from src.news import fetch_headlines, risk_meter  # noqa: E402
 from src.technicals import technical_snapshot  # noqa: E402
 from src.vix_futures import fetch_vix_futures_curve  # noqa: E402

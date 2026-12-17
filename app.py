@@ -14,19 +14,19 @@ from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 from plotly.subplots import make_subplots
 
-from src import commentary_v3 as C
-from src import events_v3 as EV
-from src import fedwatch_v4 as F
+from src import commentary_v4 as C
+from src import events_v4 as EV
+from src import fedwatch_v5 as F
 from src import fred as FR
-from src import gex_v5 as G
+from src import gex_v6 as G
 from src import glossary_v2 as GL
 from src import sahm as SH
-from src import sentiment_v3 as S
+from src import sentiment_v4 as S
 from src import sentiment_attrib as SA
-from src import earnings_iv_v3 as EIV
+from src import earnings_iv_v4 as EIV
 from src import history as H
 from src.econ_calendar_v3 import fetch_calendar
-from src.data_v3 import (
+from src.data_v4 import (
     CROSS_ASSETS,
     DEFENSIVE_SECTORS,
     INDICES,
@@ -261,7 +261,7 @@ def _empty_price_bundle():
 @st.cache_data(ttl=900)
 def load_data():
     # One overall deadline across all groups: the bounded parallel fetch
-    # in src/data_v3.py means a tarpitted Yahoo day costs ~75s once, not
+    # in src/data_v4.py means a tarpitted Yahoo day costs ~75s once, not
     # a hung page. Any empty frame raises _PartialLoadError carrying the
     # partial bundle, so a bad Yahoo minute is rendered (banner +
     # neutral sleeves) but never cached for the 900s TTL.
@@ -333,6 +333,17 @@ def load_calendar():
 
 
 _gex_fail_cache: dict = {}
+# Failure backoff (2026-12-17, crumb discipline): first failure
+# retries after one fragment tick (300s), then 600/1200, capped
+# 1800s. The old flat 120s window expired before every 300s tick,
+# so a dead live chain was retried (a getcrumb burst) on every
+# tick indefinitely. Entry: (fail_time, message, count, retry_s).
+_GEX_FAIL_BASE_S = 300
+_GEX_FAIL_CAP_S = 1800
+
+
+def _gex_retry_s(count: int) -> int:
+    return min(_GEX_FAIL_BASE_S * 2 ** (count - 1), _GEX_FAIL_CAP_S)
 
 
 @st.cache_data(ttl=900)
@@ -346,15 +357,20 @@ def load_gex(etf: str):
     # But uncached failures were retried by all 10 tab fragments every
     # tick, and each retry is a burst of Yahoo crumb fetches — part of
     # what kept the cloud IP crumb-rate-limited (2026-12-17). Failures
-    # are now negative-cached 120s (same window as _shared_load);
-    # ↻ Refresh clears cache_data and this dict (see button handler).
+    # are negative-cached with exponential backoff (300s -> 30min cap;
+    # see _gex_retry_s). ↻ Refresh forces one attempt (backdating the
+    # entry, count preserved so backoff keeps escalating) but does
+    # NOT bypass the module-level crumb negative-cache — while that
+    # window is closed the attempt fails fast and the archive serves.
     ent = _gex_fail_cache.get(etf)
-    if ent is not None and time.monotonic() - ent[0] < _FAIL_RETRY_S:
+    if ent is not None and time.monotonic() - ent[0] < ent[3]:
         raise RuntimeError(ent[1])
     try:
         out = _load_gex_cached(etf)
     except Exception as e:
-        _gex_fail_cache[etf] = (time.monotonic(), str(e))
+        count = (ent[2] + 1) if ent is not None else 1
+        _gex_fail_cache[etf] = (time.monotonic(), str(e), count,
+                                _gex_retry_s(count))
         raise
     _gex_fail_cache.pop(etf, None)
     return out
@@ -726,7 +742,8 @@ def _score_key(data_key, failed, vx_fut, vx_fut_asof, headline_meter,
     gex_txt = ""
     if spy_gex:
         gex_txt = (f"{spy_gex.get('zero_gamma')}|{spy_gex.get('spot')}|"
-                   f"{spy_gex.get('total_net')}|{spy_gex.get('as_of')}")
+                   f"{spy_gex.get('total_net')}|"
+                   f"{spy_gex.get('as_of_label') or spy_gex.get('as_of')}")
     fed_txt = ""
     if fed:
         fed_txt = (f"{fed.get('p_cut')}|{fed.get('p_hold')}|"
@@ -911,7 +928,14 @@ with col_ts:
 with col_btn:
     if st.button("↻ Refresh", width="stretch"):
         st.cache_data.clear()
-        _gex_fail_cache.clear()
+        # Force one live-GEX attempt: backdate failure entries so
+        # the backoff window reads expired, count preserved (a
+        # repeat failure keeps escalating). The crumb negative-
+        # cache in gex_v6 is deliberately NOT cleared — Refresh
+        # must not re-burst getcrumb inside a closed window.
+        for _etf, (_t, _msg, _n, _r) in list(_gex_fail_cache.items()):
+            _gex_fail_cache[_etf] = (_t - _r - 1, _msg, _n, _r)
+        F.clear_failure_cache()
         _fail_cache.clear()
         st.rerun()
 
@@ -2151,7 +2175,7 @@ def _tab_gex():
     # Sequential, not concurrent (2026-12-17): three simultaneous
     # chain fetches are three simultaneous Yahoo crumb fetches,
     # which is exactly the burst that rate-limits the cloud IP.
-    # With the shared cached crumb in gex_v5 each load is ~1-3s.
+    # With the shared cached crumb in gex_v6 each load is ~1-3s.
     _gex = {}
     for _etf in ("SPY", "QQQ", "IWM"):
         _e, _g, _err = _try_gex(_etf)
@@ -2161,15 +2185,16 @@ def _tab_gex():
     # (snapshot date — same wording as the per-ETF labels below).
     _live = [e for e in ("SPY", "QQQ", "IWM")
              if _gex[e][0] is not None and not _gex[e][0].get("as_of")]
-    _arch = {e: _gex[e][0]["as_of"] for e in ("SPY", "QQQ", "IWM")
+    _arch = {e: (_gex[e][0].get("as_of_label") or _gex[e][0]["as_of"])
+             for e in ("SPY", "QQQ", "IWM")
              if _gex[e][0] is not None and _gex[e][0].get("as_of")}
     _arch_date = (", ".join(sorted({str(d) for d in _arch.values()}))
                   if _arch else "")
     if _arch and not _live:
         _live_err = next((err for _g, err in _gex.values() if err), "")
         st.caption(f"Chain data: archive snapshot (as of {_arch_date}) "
-                   f"— live chain unavailable, retries every 5 min. "
-                   f"↻ Refresh reloads."
+                   f"— live chain unavailable; retry backs off "
+                   f"(5→30 min), ↻ Refresh forces one attempt."
                    + (f" Live error: {_live_err[:220]}" if _live_err
                       else ""))
     elif _live and not _arch:
@@ -2207,7 +2232,7 @@ def _tab_gex():
                           f"{float(_last['gamma_flip']):.0f}"
                           if pd.notna(_last["gamma_flip"]) else "—")
                 st.caption(f"As of {_last['date'].date()} close (daily "
-                           f"archive) — live chain retries every 5 min.")
+                           f"archive) — live retry backs off 5→30 min, ↻ Refresh forces one attempt.")
             else:
                 st.warning(f"GEX unavailable for {etf}: {err}")
             continue
@@ -2222,7 +2247,8 @@ def _tab_gex():
                   f"{g['zero_gamma']:.0f}" if g["zero_gamma"] else "—")
         if g.get("as_of"):
             st.info(f"Live chain unavailable — showing the latest "
-                    f"archive snapshot (as of {g['as_of']}).")
+                    f"archive snapshot (as of "
+                    f"{g.get('as_of_label') or g['as_of']}).")
         st.plotly_chart(G.gex_chart(g, f"{name} — net GEX by strike "
                                       f"({', '.join(g['expiries'])})"),
                         width="stretch", config=PLOTLY_CONFIG)

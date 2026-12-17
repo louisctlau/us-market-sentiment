@@ -14,6 +14,17 @@ server-side fetch (urllib, curl, even a real browser) now gets a 403
 fedwatch and iv_history) so Streamlit Cloud picks up the fresh module
 after the γflip fix; old path deleted from the repo tree in this push.
 
+2026-12-17 (crumb discipline): while the direct crumb is
+negative-cached, the yfinance fallback is skipped entirely — each
+yf attempt is another getcrumb against an already-limited IP
+(~36/hr across tickers/fragments) and cannot succeed while the
+crumb window is closed; the archive serves until it clears.
+gex_from_archive now parses the archive's fetched_at_utc and
+returns as_of_label with the snapshot time in ET (date-only
+fallback for older CSVs), so captions stop implying a same-day
+snapshot is the close. Renamed gex_v5 -> gex_v6 (earnings_iv_v3
+-> earnings_iv_v4 imports it); old paths deleted in this push.
+
 2026-12-17 (even later): cloud still served the archive snapshot
 after the shared-crumb push (061f4fcd). The live caption's error
 string named only the yfinance and CBOE paths — the direct v7
@@ -254,6 +265,19 @@ _CRUMB_TTL_S = 60 * 60
 _CRUMB_FAIL_TTL_S = 5 * 60
 
 
+def crumb_negative_cached() -> int:
+    """Seconds left on the crumb negative-cache, 0 when not active.
+
+    While this is > 0 every Yahoo crumb fetch is known-doomed, so
+    callers must not start another one (yfinance fallback included)
+    — each attempt only sustains the rate limit. (2026-12-17)"""
+    st = _crumb_state
+    if not st["fail_msg"]:
+        return 0
+    left = _CRUMB_FAIL_TTL_S - (time.monotonic() - st["fail_at"])
+    return int(left) if left > 0 else 0
+
+
 def _shared_crumb(force: bool = False):
     """(session, crumb) for the direct options endpoint.
 
@@ -273,10 +297,8 @@ def _shared_crumb(force: bool = False):
         if (not force and st["crumb"]
                 and time.monotonic() - st["fetched"] < _CRUMB_TTL_S):
             return st["session"], st["crumb"]
-        if (not force and st["fail_msg"]
-                and time.monotonic() - st["fail_at"] < _CRUMB_FAIL_TTL_S):
-            retry_in = int(_CRUMB_FAIL_TTL_S
-                           - (time.monotonic() - st["fail_at"]))
+        retry_in = crumb_negative_cached()
+        if not force and retry_in > 0:
             raise RuntimeError(
                 f"Yahoo crumb fetch failed (negative-cached, "
                 f"retry in {retry_in}s): {st['fail_msg']}")
@@ -403,7 +425,7 @@ def _yahoo_chain(ticker: str, max_expiries: int) -> dict:
     Returns {"spot": float, "options": [ {option, bid, ask, volume,
     open_interest, iv, gamma, last_trade_price}, ... ]} with model
     Black-Scholes gamma per contract (r = 4%, q = 0). Shared by the GEX
-    path below and the earnings-IV straddle (src/earnings_iv_v3.py), so
+    path below and the earnings-IV straddle (src/earnings_iv_v4.py), so
     there is exactly one Yahoo code path.
 
     Bounded (2026-11-20, midday): Yahoo intermittently rate-limits
@@ -436,6 +458,17 @@ def _yahoo_chain(ticker: str, max_expiries: int) -> dict:
         return _yahoo_chain_direct(ticker, max_expiries)
     except Exception as e:  # noqa: BLE001 - fall through to yfinance
         errors.append(f"direct-v7: {e}")
+    retry_in = crumb_negative_cached()
+    if retry_in > 0:
+        # Crumb window closed: a yfinance attempt is just another
+        # getcrumb against the limited IP (~36/hr across tickers
+        # and fragment ticks) and cannot succeed. Skip it entirely;
+        # the archive fallback serves until the window clears.
+        # (2026-12-17 crumb discipline.)
+        errors.append(
+            f"yf: skipped (crumb negative-cached, retry in {retry_in}s)")
+        raise RuntimeError(
+            f"Yahoo failed for {ticker} [" + "; ".join(errors) + "]")
     curl = _curl_session()
     if curl is not None:
         # Impersonated yfinance only. The plain transport is
@@ -617,6 +650,19 @@ def gex_from_archive(etf: str, n_expiries: int = 3) -> dict:
     if sub.empty:
         raise RuntimeError(f"{etf} is not in the archived chain file")
     as_of = pd.to_datetime(sub["snapshot_date"].iloc[0]).date()
+    # Snapshot time honesty (2026-12-17): the archive is rebuilt
+    # hourly intraday, so "as of <date>" implied a close snapshot
+    # that may be minutes old. fetched_at_utc (per ticker, from
+    # the archive builder) gives the actual snapshot time in ET;
+    # older CSVs without the column fall back to date-only.
+    as_of_label = str(as_of)
+    if "fetched_at_utc" in sub.columns:
+        fetched = pd.to_datetime(sub["fetched_at_utc"], utc=True,
+                                 errors="coerce").max()
+        if pd.notna(fetched):
+            et = fetched.tz_convert("America/Toronto")
+            as_of_label = (f"{et:%b} {et.day}, {et.year} "
+                           f"{et.hour % 12 or 12}:{et:%M %p} ET")
     spot = float(sub["underlying_price"].median())
     rows = []
     for _, row in sub.iterrows():
@@ -644,6 +690,7 @@ def gex_from_archive(etf: str, n_expiries: int = 3) -> dict:
     out = _aggregate(contracts, spot, n_expiries)
     out["etf"] = etf
     out["as_of"] = as_of
+    out["as_of_label"] = as_of_label
     return out
 
 

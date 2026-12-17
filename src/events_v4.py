@@ -2,7 +2,7 @@
 
 Historical FOMC decision dates are derived from the scheduled meeting
 calendar (decision day = second day of the meeting), 2022-2026; 2027+
-decisions come from fedwatch_v4.MEETINGS (the maintained schedule, so
+decisions come from fedwatch_v5.MEETINGS (the maintained schedule, so
 there is one list to extend, not two). CPI dates are the BLS release
 schedule through Dec 2027 (verified Dec 12, 2026 at
 bls.gov/schedule/news_release/cpi.htm). Renamed from events.py
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from .fedwatch_v4 import MEETINGS as _FEDWATCH_MEETINGS
+from .fedwatch_v5 import MEETINGS as _FEDWATCH_MEETINGS
 
 # FOMC scheduled meeting *start* dates, 2022-2026. Standard FOMC calendar.
 _FOMC_STARTS = [
