@@ -14,6 +14,27 @@ server-side fetch (urllib, curl, even a real browser) now gets a 403
 fedwatch and iv_history) so Streamlit Cloud picks up the fresh module
 after the γflip fix; old path deleted from the repo tree in this push.
 
+2026-12-17 (even later): cloud still served the archive snapshot
+after the shared-crumb push (061f4fcd). The live caption's error
+string named only the yfinance and CBOE paths — the direct v7
+path's error was being overwritten by the yfinance fallback loop
+(`last = e` each attempt), so the actual cloud failure was
+invisible. Fixes: every attempted path now contributes its own
+labelled error to the raised message (direct-v7 / yf-impersonated
+/ yf-plain / CBOE, including curl_cffi import failure if that is
+what is happening in cloud); getcrumb rotates query2 -> query1
+(the 429 may be per-host) with one attempt per host instead of a
+0/5/15s burst, and a crumb failure is negative-cached process-wide
+for 5 min so retries stop sustaining the rate limit — archive
+serves meanwhile, and the first success caches the crumb for 60
+min; the v7 options call retries once on query1 if query2 429s;
+the proven-dead plain yfinance transport is skipped when the
+impersonated session exists (it only added another getcrumb
+burst). Crumbless v7 verified 401 on both hosts locally — a crumb
+is mandatory, there is no crumbless variant. Renamed gex_v4 ->
+gex_v5 (earnings_iv_v2 -> earnings_iv_v3 imports it); old paths
+deleted from the repo tree in this push.
+
 2026-12-17 (later): impersonated-first via yfinance still served the
 archive snapshot in Streamlit Cloud. Root cause is crumb pressure,
 not the transport: every yfinance Ticker object fetches its own
@@ -227,44 +248,65 @@ def _yahoo_sessions(timeout: float = 15) -> list:
 import threading as _threading
 
 _crumb_lock = _threading.Lock()
-_crumb_state: dict = {"session": None, "crumb": None, "fetched": 0.0}
-_CRUMB_TTL_S = 30 * 60
+_crumb_state: dict = {"session": None, "crumb": None, "fetched": 0.0,
+                      "fail_at": 0.0, "fail_msg": ""}
+_CRUMB_TTL_S = 60 * 60
+_CRUMB_FAIL_TTL_S = 5 * 60
 
 
 def _shared_crumb(force: bool = False):
     """(session, crumb) for the direct options endpoint.
 
-    Cached process-wide; refreshed when stale, forced (401), or
-    missing. getcrumb 429s are retried with backoff (5s, 15s) —
-    the rate limit is a burst window, and the old code never
-    retried the impersonated transport at all.
+    Cached process-wide (60-min TTL); refreshed when stale, forced
+    (401), or missing. One getcrumb attempt per host, query2 then
+    query1 — the 429 may be per-host, and the old 0/5/15s burst
+    against one host only deepened it. A failure is negative-cached
+    for 5 min process-wide: while the cloud IP is crumb-limited,
+    every retry is another getcrumb hit sustaining the limit, so
+    the archive fallback serves until the window clears and one
+    success then covers an hour of fetches. (2026-12-17: cloud
+    still archive-only after 061f4fcd, and the direct path's error
+    was invisible — see _yahoo_chain.)
     """
     with _crumb_lock:
         st = _crumb_state
         if (not force and st["crumb"]
                 and time.monotonic() - st["fetched"] < _CRUMB_TTL_S):
             return st["session"], st["crumb"]
-        from curl_cffi.requests import Session as _CurlSession
+        if (not force and st["fail_msg"]
+                and time.monotonic() - st["fail_at"] < _CRUMB_FAIL_TTL_S):
+            retry_in = int(_CRUMB_FAIL_TTL_S
+                           - (time.monotonic() - st["fail_at"]))
+            raise RuntimeError(
+                f"Yahoo crumb fetch failed (negative-cached, "
+                f"retry in {retry_in}s): {st['fail_msg']}")
+        try:
+            from curl_cffi.requests import Session as _CurlSession
+        except Exception as e:  # noqa: BLE001 - name it in the error
+            raise RuntimeError(
+                f"curl_cffi unavailable in this environment: "
+                f"{type(e).__name__}: {e}")
         sess = _CurlSession(impersonate="chrome")
-        last = None
-        for wait in (0, 5, 15):
-            if wait:
-                time.sleep(wait)
+        errors = []
+        try:
+            sess.get("https://fc.yahoo.com", timeout=10)
+        except Exception as e:  # noqa: BLE001 - cookie prime is best-effort
+            errors.append(f"fc.yahoo.com prime {type(e).__name__}: {e}")
+        for host in ("query2", "query1"):
             try:
-                sess.get("https://fc.yahoo.com", timeout=10)
                 r = sess.get(
-                    "https://query2.finance.yahoo.com/v1/test/getcrumb",
+                    f"https://{host}.finance.yahoo.com/v1/test/getcrumb",
                     timeout=10)
                 if r.status_code == 200 and r.text.strip():
                     st.update(session=sess, crumb=r.text.strip(),
-                              fetched=time.monotonic())
+                              fetched=time.monotonic(), fail_msg="")
                     return sess, st["crumb"]
-                last = f"getcrumb HTTP {r.status_code}"
-                if r.status_code != 429:
-                    break
-            except Exception as e:  # noqa: BLE001 - retry, then report
-                last = f"{type(e).__name__}: {e}"
-        raise RuntimeError(f"Yahoo crumb fetch failed: {last}")
+                errors.append(f"getcrumb {host} HTTP {r.status_code}")
+            except Exception as e:  # noqa: BLE001 - try next host
+                errors.append(
+                    f"getcrumb {host} {type(e).__name__}: {e}")
+        st.update(fail_at=time.monotonic(), fail_msg="; ".join(errors))
+        raise RuntimeError(f"Yahoo crumb fetch failed: {st['fail_msg']}")
 
 
 def _yahoo_chain_direct(ticker: str, max_expiries: int) -> dict:
@@ -276,19 +318,34 @@ def _yahoo_chain_direct(ticker: str, max_expiries: int) -> dict:
     caller falls through to the yfinance transports.
     """
     sess, crumb = _shared_crumb()
-    url = f"https://query2.finance.yahoo.com/v7/finance/options/{ticker}"
     today = datetime.now(ZoneInfo("America/Toronto")).date()
 
     def _get(params):
         nonlocal sess, crumb
-        r = sess.get(url, params={**params, "crumb": crumb}, timeout=10)
-        if r.status_code == 401:  # stale crumb: refresh once, retry
-            sess, crumb = _shared_crumb(force=True)
+        # query2 first; on 429/5xx retry once on query1 with the
+        # same crumb (the limit may be per-host). 401 = stale
+        # crumb: force-refresh once and retry on query2.
+        attempts = []
+        for host in ("query2", "query1"):
+            url = (f"https://{host}.finance.yahoo.com"
+                   f"/v7/finance/options/{ticker}")
             r = sess.get(url, params={**params, "crumb": crumb},
                          timeout=10)
-        if r.status_code != 200:
+            if r.status_code == 401 and host == "query2":
+                sess, crumb = _shared_crumb(force=True)
+                r = sess.get(url, params={**params, "crumb": crumb},
+                             timeout=10)
+            if r.status_code == 200:
+                break
+            attempts.append(f"{host} HTTP {r.status_code}")
+            if r.status_code not in (429, 500, 502, 503):
+                break
+        else:
+            r = None
+        if r is None or r.status_code != 200:
             raise RuntimeError(
-                f"Yahoo options HTTP {r.status_code} for {ticker}")
+                f"Yahoo options failed for {ticker}: "
+                + "; ".join(attempts))
         result = (r.json().get("optionChain") or {}).get("result") or []
         if not result:
             raise RuntimeError(f"Yahoo options empty for {ticker}")
@@ -346,7 +403,7 @@ def _yahoo_chain(ticker: str, max_expiries: int) -> dict:
     Returns {"spot": float, "options": [ {option, bid, ask, volume,
     open_interest, iv, gamma, last_trade_price}, ... ]} with model
     Black-Scholes gamma per contract (r = 4%, q = 0). Shared by the GEX
-    path below and the earnings-IV straddle (src/earnings_iv.py), so
+    path below and the earnings-IV straddle (src/earnings_iv_v3.py), so
     there is exactly one Yahoo code path.
 
     Bounded (2026-11-20, midday): Yahoo intermittently rate-limits
@@ -370,24 +427,32 @@ def _yahoo_chain(ticker: str, max_expiries: int) -> dict:
     # crumb for every ticker, instead of a fresh getcrumb per
     # yfinance Ticker object — the burst of crumb fetches is what
     # kept the cloud IP rate-limited. yfinance transports remain
-    # as fallback below.
+    # as fallback below. EVERY attempted path contributes its own
+    # labelled error: the previous version overwrote `last` on
+    # each fallback attempt, so the live caption never showed why
+    # the direct path failed in cloud (2026-12-17, 061f4fcd).
+    errors = []
     try:
         return _yahoo_chain_direct(ticker, max_expiries)
     except Exception as e:  # noqa: BLE001 - fall through to yfinance
-        last = e
-    sessions = _yahoo_sessions()
-    for attempt, sess in enumerate(sessions):
-        t0 = time.monotonic()
+        errors.append(f"direct-v7: {e}")
+    curl = _curl_session()
+    if curl is not None:
+        # Impersonated yfinance only. The plain transport is
+        # proven-dead (429s since Dec 12) and each attempt is
+        # another getcrumb burst against a limited IP.
+        transports = [("yf-impersonated", curl)]
+    else:
+        errors.append("yf-impersonated: curl_cffi unavailable")
+        transports = [("yf-plain", _TimeoutSession())]
+    for label, sess in transports:
         try:
             return _yahoo_chain_once(ticker, max_expiries,
                                      time.monotonic() + 45, session=sess)
-        except Exception as e:  # noqa: BLE001 - retry once if fast, else report
-            last = e
-            if attempt == 0 and time.monotonic() - t0 < 10:
-                time.sleep(3)
-                continue
-            break
-    raise RuntimeError(f"Yahoo failed for {ticker}: {last}")
+        except Exception as e:  # noqa: BLE001 - collect, then report all
+            errors.append(f"{label}: {type(e).__name__}: {e}")
+    raise RuntimeError(
+        f"Yahoo failed for {ticker} [" + "; ".join(errors) + "]")
 
 
 def _yahoo_chain_once(ticker: str, max_expiries: int, deadline: float,

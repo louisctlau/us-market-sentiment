@@ -18,12 +18,12 @@ from src import commentary_v3 as C
 from src import events_v3 as EV
 from src import fedwatch_v4 as F
 from src import fred as FR
-from src import gex_v4 as G
+from src import gex_v5 as G
 from src import glossary_v2 as GL
 from src import sahm as SH
 from src import sentiment_v3 as S
 from src import sentiment_attrib as SA
-from src import earnings_iv_v2 as EIV
+from src import earnings_iv_v3 as EIV
 from src import history as H
 from src.econ_calendar_v3 import fetch_calendar
 from src.data_v3 import (
@@ -2151,7 +2151,7 @@ def _tab_gex():
     # Sequential, not concurrent (2026-12-17): three simultaneous
     # chain fetches are three simultaneous Yahoo crumb fetches,
     # which is exactly the burst that rate-limits the cloud IP.
-    # With the shared cached crumb in gex_v4 each load is ~1-3s.
+    # With the shared cached crumb in gex_v5 each load is ~1-3s.
     _gex = {}
     for _etf in ("SPY", "QQQ", "IWM"):
         _e, _g, _err = _try_gex(_etf)
