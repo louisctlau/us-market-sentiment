@@ -396,8 +396,37 @@ def load_gex_feed(etf: str):
 
 # Live Yahoo is attempted rarely now (feed stale or Refresh) — the
 # cloud IP is crumb-limited and every attempt spends getcrumb.
-_gex_force_live = {"on": False}
+# ↻ Refresh arms a ONE-SHOT force-live per ETF in the clicking
+# session only (st.session_state, never a process-wide flag): the
+# GEX tab's resolve consumes it, so the next load — this session's
+# next fragment tick and every other session — is back to
+# trimmed-feed-primary. (The old process-wide flag was set on
+# Refresh and never reset, so one click bypassed the fresh feed
+# for all sessions until container restart, hammering getcrumb —
+# the exact pressure the Dec 17 feed was built to avoid.)
+_GEX_FORCE_LIVE_KEY = "gex_force_live_pending"
+_GEX_ETFS = ("SPY", "QQQ", "IWM")
 _FEED_FRESH_S = 3600
+
+
+def _gex_force_live_pending(etf: str, *, consume: bool) -> bool:
+    """True if this session's ↻ Refresh armed a one-shot live
+    attempt for `etf`. With consume=True the arm is spent by this
+    call whether the live attempt then succeeds, fails, or turns
+    out unnecessary (stale feed) — it can never linger into a
+    later load. Reassigned, not mutated in place, so Streamlit
+    persists it. No session context (bare-mode import) reads as
+    not armed: feed-primary, never a crash."""
+    try:
+        pending = tuple(st.session_state.get(_GEX_FORCE_LIVE_KEY, ()))
+    except Exception:  # noqa: BLE001 - no session: not armed
+        return False
+    if etf not in pending:
+        return False
+    if consume:
+        st.session_state[_GEX_FORCE_LIVE_KEY] = tuple(
+            e for e in pending if e != etf)
+    return True
 
 
 def _feed_age_s(g) -> float | None:
@@ -408,19 +437,31 @@ def _feed_age_s(g) -> float | None:
             ).total_seconds()
 
 
-def resolve_gex(etf: str):
+def resolve_gex(etf: str, *, consume_force_live: bool = True):
     """GEX source order (2026-12-17): 15-min trimmed feed primary
     while fresh (<=60 min old); live Yahoo only when the feed is
-    stale/missing or Refresh forced it (existing crumb backoff
-    applies); hourly archive second fallback; a stale feed still
-    beats nothing. Returns (dict_or_None, error_or_None)."""
+    stale/missing or this session's Refresh armed its one-shot
+    (existing crumb backoff applies); hourly archive second
+    fallback; a stale feed still beats nothing. Returns
+    (dict_or_None, error_or_None).
+
+    consume_force_live=False peeks at the arm without spending
+    it — the Positioning sleeve's SPY resolve in
+    load_dashboard_state() runs before the GEX tab in the same
+    Refresh rerun and must read the same source the tab will
+    show; the tab's own resolve (the default) spends the arm,
+    so subsequent loads return to feed-primary. The live result
+    itself is shared via load_gex's cache, so the peek costs no
+    extra Yahoo fetch (a failure is negative-cached likewise)."""
+    force_live = _gex_force_live_pending(
+        etf, consume=consume_force_live)
     feed, feed_err = None, None
     try:
         feed = load_gex_feed(etf)
     except Exception as e:  # noqa: BLE001 - fall through
         feed_err = str(e)
     age = _feed_age_s(feed)
-    if feed is not None and not _gex_force_live["on"] and (
+    if feed is not None and not force_live and (
             age is None or age <= _FEED_FRESH_S):
         return feed, None
     live_err = None
@@ -888,7 +929,13 @@ def load_dashboard_state():
     # 15-min trimmed feed primary (live Yahoo rarely, hourly
     # archive fallback) — same resolver as the GEX tab, so
     # Positioning scores real dealer gamma instead of neutral 50.
-    spy_gex, _spy_gex_err = resolve_gex("SPY")
+    # Peek, don't consume, a Refresh-armed one-shot: this runs
+    # before the GEX tab in the Refresh rerun (and at the top of
+    # every fragment), and the tab's resolve spends the arm —
+    # so Positioning and the tab agree on the source that render,
+    # and the next tick is feed-primary again.
+    spy_gex, _spy_gex_err = resolve_gex(
+        "SPY", consume_force_live=False)
     try:
         fed = S.fed_stance(load_fedwatch()["meetings"])
     except Exception:
@@ -989,9 +1036,14 @@ with col_btn:
         for _etf, (_t, _msg, _n, _r) in list(_gex_fail_cache.items()):
             _gex_fail_cache[_etf] = (_t - _r - 1, _msg, _n, _r)
         # Refresh is one of the two live-Yahoo triggers (the other
-        # is a stale feed); also drop the module feed cache so the
-        # newest 15-min snapshot is re-downloaded.
-        _gex_force_live["on"] = True
+        # is a stale feed): arm a one-shot live attempt per ETF in
+        # THIS session only — the GEX tab's resolve in the rerun
+        # below consumes each arm, so later loads (and every other
+        # session) return to trimmed-feed-primary instead of
+        # bypassing the fresh feed until container restart. Also
+        # drop the module feed cache so the newest 15-min snapshot
+        # is re-downloaded.
+        st.session_state[_GEX_FORCE_LIVE_KEY] = _GEX_ETFS
         G.clear_feed_cache()
         F.clear_failure_cache()
         _fail_cache.clear()
