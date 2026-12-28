@@ -24,8 +24,8 @@ from src import sahm as SH
 from src import sentiment_v4 as S
 from src import sentiment_attrib as SA
 from src import earnings_iv_v6 as EIV
-from src import history as H
-from src.econ_calendar_v3 import fetch_calendar
+from src import history_v2 as H
+from src.econ_calendar_v4 import CalendarPartialError, fetch_calendar
 from src.data_v4 import (
     CROSS_ASSETS,
     DEFENSIVE_SECTORS,
@@ -39,7 +39,7 @@ from src.data_v4 import (
     fetch_all,
     pct_change,
 )
-from src.earnings import fetch_earnings
+from src.earnings_v2 import EarningsPartialError, fetch_earnings
 from src.news import fetch_headlines, risk_meter
 from src.technicals import ordinal, rsi, sma, technical_snapshot
 from src.vix_futures import fetch_vix_futures_curve
@@ -53,6 +53,10 @@ _NYSE_HOLIDAYS = {
 }
 # 1:00 PM ET closes (day after Thanksgiving, Christmas Eve).
 _NYSE_EARLY_CLOSE = {"2026-11-27", "2026-12-24", "2027-11-26"}
+# Fail-closed coverage end (2026-12-28, audit item 15): past this
+# date a 2028 holiday would read as a session day, so market
+# status and the snapshot alarm say "unknown" instead of guessing.
+_NYSE_CALENDAR_COVERAGE_END = date(2027, 12, 31)
 
 
 def market_status(now=None):
@@ -60,6 +64,10 @@ def market_status(now=None):
     et = ZoneInfo("America/Toronto")
     now = now or datetime.now(et)
     d = now.strftime("%Y-%m-%d")
+    if now.date() > _NYSE_CALENDAR_COVERAGE_END:
+        return ("🔴 Market status unknown — NYSE holiday calendar "
+                "coverage ended Dec 31, 2027; extend _NYSE_HOLIDAYS "
+                "in app.py")
     t = now.hour + now.minute / 60 + now.second / 3600
     if now.weekday() >= 5 or d in _NYSE_HOLIDAYS:
         return "🔴 Market closed"
@@ -225,14 +233,14 @@ _FAIL_RETRY_S = 120
 _fail_cache: dict = {}
 
 
-def _shared_load(key, loader, make_fallback):
+def _shared_load(key, loader, make_fallback, retry_s=_FAIL_RETRY_S):
     """Run a raise-on-failure cached loader for shared state.
 
     Returns (value, error_str_or_None). On _PartialLoadError the partial
     payload is the value; on any other exception make_fallback(exc) is.
-    Failures are negative-cached for _FAIL_RETRY_S (see above)."""
+    Failures are negative-cached for retry_s (see above)."""
     ent = _fail_cache.get(key)
-    if ent is not None and time.monotonic() - ent[0] < _FAIL_RETRY_S:
+    if ent is not None and time.monotonic() - ent[0] < retry_s:
         return ent[1], ent[2]
     try:
         value = loader()
@@ -245,6 +253,19 @@ def _shared_load(key, loader, make_fallback):
         return value, str(e)
     _fail_cache.pop(key, None)
     return value, None
+
+
+def _secondary_load(key, loader, make_fallback, retry_s=900):
+    """_shared_load for secondary tab loaders (2026-12-28, audit
+    Tier 2 item 9): a partial/None/fallback result is rendered now
+    but never cached by st.cache_data as a success — the loader
+    raises _PartialLoadError carrying it, and this wrapper
+    negative-caches that outcome for retry_s (~15 min, one
+    fragment-tick cadence longer than the shared-state 120s so a
+    dead FRED/Nasdaq/Yahoo path is not re-burst every 5-min tick;
+    Yahoo paths additionally respect the crumb negative-cache in
+    gex_v8). ↻ Refresh clears _fail_cache, forcing one retry."""
+    return _shared_load(key, loader, make_fallback, retry_s=retry_s)
 
 
 def _empty_price_bundle():
@@ -329,7 +350,14 @@ def load_news():
 def load_calendar():
     # Failures raise (see load_news); the fetch stamp rides the cached
     # tuple so the caption shows when the data was actually fetched.
-    return fetch_calendar(), datetime.now(timezone.utc)
+    # A partial week (some days failed) raises _PartialLoadError
+    # carrying what loaded, so it renders with a warning but is
+    # never cached for the hour as complete (2026-12-28, item 9).
+    try:
+        return fetch_calendar(), datetime.now(timezone.utc)
+    except CalendarPartialError as e:
+        raise _PartialLoadError(
+            (e.partial, datetime.now(timezone.utc)), str(e)) from e
 
 
 _gex_fail_cache: dict = {}
@@ -524,38 +552,60 @@ def load_gex_history():
         except Exception:
             df = None
     if df is None or df.empty:
-        return None, None
+        # Raise, never cache (None, None) for the hour as success.
+        raise _PartialLoadError(
+            (None, None),
+            "GEX history unavailable (GitHub archive and bundled "
+            "copy both unreadable)")
     df = df[df["ticker"] == "SPY"].sort_values("date")
     if df.empty:
-        return None, None
+        raise _PartialLoadError(
+            (None, None),
+            "GEX history unavailable (no SPY rows in the archive)")
     df = df.copy()
     df["flip_dist"] = df["spot"] - df["gamma_flip"]
     label = (f"data/options_history.csv ({source}; latest snapshot "
              f"{df['date'].max():%b %d, %Y})")
+    if "bundled" in source:
+        # The stale bundled copy renders, labelled, but must not be
+        # cached for the hour as if it were the current archive —
+        # a transient GitHub failure retries in ~15 min instead
+        # (2026-12-28, item 9).
+        raise _PartialLoadError(
+            (df, label),
+            "GitHub GEX-history archive unavailable — showing the "
+            "bundled local fallback")
     return df, label
 
 
 @st.cache_data(ttl=900)
-def load_fedwatch():
-    # Failures raise instead of being returned (see load_gex note above).
-    return F.fedwatch()
-
-
-@st.cache_data(ttl=900)
 def load_fedwatch_with_fallback():
-    """Live Fed Watch, falling back to the last good snapshot (written by
-    the daily snapshot cron) when Yahoo fails — the tab must never sit
-    blank the way it did on 2026-12-04, when a tarpitted ZQ fetch left
-    the charts unrendered for minutes with no warning. Returns
-    (fw_dict, as_of_label_or_None)."""
+    """The ONE Fed Watch resolver for both the Macro score sleeve
+    and the Fed Watch tab (2026-12-28, audit item 17: the sleeve
+    used a live-only loader while the tab fell back to the
+    snapshot, so they could disagree). Live ZQ first, last-good
+    snapshot (written by the daily snapshot cron) when Yahoo
+    fails — the tab must never sit blank the way it did on
+    2026-12-04. Returns (fw_dict, snapshot_as_of_or_None,
+    fetched_at_utc_or_None): the fetch stamp rides the cached
+    tuple so the caption states when the odds were actually
+    stripped, not "on page load". The snapshot fallback raises
+    _PartialLoadError carrying the same triple, so it renders
+    labelled but is never cached for 15 min as a live success;
+    retry is ~15 min via _secondary_load (ZQ failures are also
+    negative-cached in fedwatch_v5), ↻ Refresh forces one."""
     try:
-        return F.fedwatch(), None
-    except Exception:
+        return F.fedwatch(), None, datetime.now(timezone.utc)
+    except Exception as live_e:
         last = F.read_fedwatch_last_good()
         if last is None:
             raise RuntimeError(
-                "live ZQ fetch failed and no snapshot on file")
-        return last, last.get("as_of")
+                f"live ZQ fetch failed ({live_e}) and no snapshot "
+                "on file") from live_e
+        raise _PartialLoadError(
+            (last, last.get("as_of"), None),
+            f"live ZQ fetch failed ({live_e}); showing the "
+            "last-good snapshot") from live_e
 
 
 @st.cache_data(ttl=3600)
@@ -566,26 +616,39 @@ def load_fedwatch_history():
 
 @st.cache_data(ttl=900)
 def load_ten_year():
-    # Optional context metric: None on failure, never raises, so the
-    # Fed Watch tab keeps working if DGS10 is unavailable.
-    return F.fetch_ten_year()
+    # Raises on failure (2026-12-28, item 9): returning None here
+    # cached "n/a" for 15 min as a success. Callers go through
+    # ten_year_or_none(), which renders n/a now and retries ~15 min.
+    out = F.fetch_ten_year()
+    if out is None:
+        raise RuntimeError("FRED DGS10 unavailable")
+    return out
+
+
+def ten_year_or_none():
+    """Shared 10Y accessor (Overview / Fed Watch / Macro agree):
+    the value, or None while DGS10 is down (negative-cached)."""
+    val, _err = _secondary_load("ten_year", load_ten_year,
+                                lambda e: None)
+    return val
 
 
 @st.cache_data(ttl=3600)
 def load_fed_rates_5y():
-    # Optional: None on failure, never raises — the 5y chart is skipped
-    # if FRED is down. Daily target band (DFEDTARU/DFEDTARL) + effective (DFF).
-    try:
-        start = (_toronto_today() - timedelta(days=5 * 366)).isoformat()
-        up = FR.get_series("DFEDTARU", observation_start=start)
-        lo = FR.get_series("DFEDTARL", observation_start=start)
-        eff = FR.get_series("DFF", observation_start=start)
-    except Exception:
-        return None
+    # Raises on failure (2026-12-28, item 9): returning None here
+    # cached "no chart" for an hour as a success. The caller
+    # renders without the chart and retries in ~15 min. Daily
+    # target band (DFEDTARU/DFEDTARL) + effective (DFF).
+    start = (_toronto_today() - timedelta(days=5 * 366)).isoformat()
+    up = FR.get_series("DFEDTARU", observation_start=start)
+    lo = FR.get_series("DFEDTARL", observation_start=start)
+    eff = FR.get_series("DFF", observation_start=start)
     df = (pd.DataFrame({"upper": up["value"], "lower": lo["value"]})
             .join(eff["value"].rename("effective"), how="outer")
             .sort_index().ffill())
-    return None if df.empty else df
+    if df.empty:
+        raise RuntimeError("FRED fed-funds series returned no data")
+    return df
 
 
 def fed_rates_5y_chart(df: pd.DataFrame) -> go.Figure:
@@ -615,8 +678,15 @@ def fed_rates_5y_chart(df: pd.DataFrame) -> go.Figure:
 
 @st.cache_data(ttl=3600)
 def load_earnings():
-    # Failures raise (see load_news); fetch stamp rides the cached tuple.
-    return fetch_earnings(), datetime.now(timezone.utc)
+    # Failures raise (see load_news); fetch stamp rides the cached
+    # tuple. A partial window (some days failed) raises
+    # _PartialLoadError carrying what loaded — rendered with a
+    # warning, never cached for the hour as complete (item 9).
+    try:
+        return fetch_earnings(), datetime.now(timezone.utc)
+    except EarningsPartialError as e:
+        raise _PartialLoadError(
+            (e.partial, datetime.now(timezone.utc)), str(e)) from e
 
 
 @st.cache_data(ttl=3600)
@@ -636,21 +706,37 @@ def load_history(mtime=None):
 @st.cache_data(ttl=3600)
 def load_implied(ticker: str, edate: str, time_hint: str):
     # Options-implied earnings move from the live Yahoo chain
-    # (CBOE fallback); None on any
-    # failure so one bad chain can't break the Earnings tab.
-    try:
-        return EIV.implied_move(ticker, edate, time_hint)
-    except Exception:
-        return None
+    # (CBOE fallback). Raises on failure (2026-12-28, item 9):
+    # returning None cached "n/a" for an hour as a success, so a
+    # transient chain failure pinned the scorecard row. Callers
+    # use implied_or_none() (renders n/a, retries ~15 min; the
+    # Yahoo path respects the crumb negative-cache in gex_v8, so
+    # a retry inside a closed crumb window spends no getcrumb).
+    out = EIV.implied_move(ticker, edate, time_hint)
+    if out is None:
+        raise RuntimeError(
+            f"implied move unavailable for {ticker}")
+    return out
+
+
+def implied_or_none(ticker: str, edate: str, time_hint: str):
+    val, _err = _secondary_load(
+        f"implied:{ticker}:{edate}:{time_hint}",
+        lambda: load_implied(ticker, edate, time_hint),
+        lambda e: None)
+    return val
 
 
 @st.cache_data(ttl=21600)
 def load_nfci():
-    # Chicago Fed NFCI (weekly) for the Macro tab; None on failure/no key.
-    try:
-        return FR.get_series("NFCI", observation_start="2020-01-01")
-    except Exception:
-        return None
+    # Chicago Fed NFCI (weekly) for the Macro tab. Raises on
+    # failure/no key (2026-12-28, item 9): returning None cached
+    # "NFCI unavailable" for 6h as a success. The caller renders
+    # unavailable now and retries in ~15 min.
+    out = FR.get_series("NFCI", observation_start="2020-01-01")
+    if out is None or out.empty:
+        raise RuntimeError("FRED NFCI returned no data")
+    return out
 
 
 @st.cache_data(ttl=21600)
@@ -662,13 +748,23 @@ def load_economy():
 
 @st.cache_data(ttl=3600)
 def load_yield_curve():
-    # One dead series shouldn't kill the curve — skip failures.
-    out = {}
+    # One dead series shouldn't kill the curve — it renders
+    # partial, labelled, via _PartialLoadError, and is never
+    # cached for the hour as a complete curve (2026-12-28,
+    # item 9; previously the partial dict was cached as success).
+    out, missing = {}, []
     for label, (sid, _yrs) in FR.YIELD_CURVE_SERIES.items():
         try:
-            out[label] = FR.get_series(sid, observation_start="2024-01-01")
+            df = FR.get_series(sid, observation_start="2024-01-01")
+            if df is None or df.empty:
+                raise RuntimeError("empty series")
+            out[label] = df
         except Exception:
-            continue
+            missing.append(label)
+    if missing:
+        raise _PartialLoadError(
+            out, f"yield curve incomplete: missing "
+                 f"{', '.join(missing)}")
     return out
 
 
@@ -847,7 +943,8 @@ def _score_key(data_key, failed, vx_fut, vx_fut_asof, headline_meter,
     fed_txt = ""
     if fed:
         fed_txt = (f"{fed.get('p_cut')}|{fed.get('p_hold')}|"
-                   f"{fed.get('p_hike')}|{fed.get('date')}")
+                   f"{fed.get('p_hike')}|{fed.get('date')}|"
+                   f"{fed.get('source')}")
     raw = "|".join([
         data_key, ",".join(failed), _frame_fingerprint(vx_fut),
         str(vx_fut_asof), f"{headline_meter:.4f}", str(has_headlines),
@@ -936,10 +1033,18 @@ def load_dashboard_state():
     # and the next tick is feed-primary again.
     spy_gex, _spy_gex_err = resolve_gex(
         "SPY", consume_force_live=False)
-    try:
-        fed = S.fed_stance(load_fedwatch()["meetings"])
-    except Exception:
-        fed = None
+    # Same resolver as the Fed Watch tab (live, else labelled
+    # last-good snapshot), so the Macro sleeve and the tab can
+    # never disagree (2026-12-28, item 17). Methodology is
+    # unchanged — fed_stance on the nearest meeting — but on a
+    # live-ZQ failure the sleeve now scores the snapshot stance
+    # the tab shows instead of silently dropping the Fed input.
+    (_fw, _fw_as_of, _fw_fetched), _fw_err = _secondary_load(
+        "fedwatch", load_fedwatch_with_fallback,
+        lambda e: (None, None, None))
+    fed = S.fed_stance(_fw["meetings"]) if _fw else None
+    if fed is not None:
+        fed = {**fed, "source": _fw_as_of or "live"}
     failed = sorted({name for group in (idx, vm, vx, sec, xa, br, cr5y)
                      for name, df in group.items() if df.empty})
     data_key = _data_key((idx, vm, vx, sec, br, cr5y, sfred))
@@ -1123,6 +1228,21 @@ def _tab_overview():
     # to the recomputed prior when no snapshot exists yet (first days).
     _hist = load_history(history_mtime)
     _prev = H.latest_record(_hist, before=_today.isoformat())
+    # Stale-snapshot alarm (2026-12-28, item 17): the latest record
+    # on file (today's included — _prev excludes it) vs the latest
+    # session whose weekday 5:30 PM ET snapshot should have landed
+    # (6:30 PM ET grace). Green = current, red = stale/unknown,
+    # with honest ET session dates either way.
+    _latest_rec = H.latest_record(_hist)
+    _now_et = datetime.now(_TORONTO)
+    _stale = H.snapshot_staleness(
+        _latest_rec["date"] if _latest_rec else None, _today,
+        _now_et.hour + _now_et.minute / 60, _NYSE_HOLIDAYS,
+        _NYSE_CALENDAR_COVERAGE_END)
+    if _stale["state"] == "current":
+        st.caption(f"🟢 :green[{_stale['message']}]")
+    else:
+        st.markdown(f"🔴 :red[**{_stale['message']}**]")
     if _prev and _prev.get("sleeves"):
         _prior_comps = {k: (float(v),) for k, v in _prev["sleeves"].items()}
     else:
@@ -1345,7 +1465,7 @@ def _tab_overview():
         # Displayed 10Y = FRED DGS10 official close via the shared accessor
         # (load_ten_year) — the same value Fed Watch and Macro show. The
         # chart is Yahoo ^TNX (intraday) and is labelled as such.
-        _s10 = load_ten_year()
+        _s10 = ten_year_or_none()
         if _s10:
             st.metric("US 10Y", f"{_s10[0]:.2f}%",
                       help=f"FRED DGS10 close as of {_s10[1]} — same series "
@@ -1378,7 +1498,7 @@ def _tab_overview():
                ("WTI Crude", xa["WTI Crude Oil"], "${:.1f}"),
                ("Gold", xa["Gold"], "${:.0f}"),
                ("US 10Y", vm["US 10Y Yield"], "{:.2f}%")]
-    _s10x = load_ten_year()
+    _s10x = ten_year_or_none()
     for col, (label, df, fmt) in zip(xa_cols, xa_defs):
         if label == "US 10Y":
             # Same shared FRED DGS10 close as everywhere else (see above).
@@ -1722,7 +1842,11 @@ def _tab_macro():
         st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
 
         st.subheader("US Treasury yield curve")
-        yc = load_yield_curve()
+        yc, yc_err = _secondary_load("yield_curve", load_yield_curve,
+                                     lambda e: {})
+        if yc_err:
+            st.caption(f"⚠️ {yc_err} — partial curve shown; retrying "
+                       "in ~15 min (not cached as complete).")
         if yc:
             def curve_on(target):
                 pts = []
@@ -1803,9 +1927,12 @@ def _tab_macro():
         econ_chart("GDP")
 
         st.subheader("Financial Conditions — Chicago Fed NFCI")
-        nfci = load_nfci()
+        nfci, nfci_err = _secondary_load("nfci", load_nfci,
+                                         lambda e: None)
         if nfci is None or nfci.empty:
-            st.caption("NFCI unavailable right now.")
+            st.caption("NFCI unavailable right now"
+                       + (f" ({nfci_err}); retrying in ~15 min."
+                          if nfci_err else "."))
         else:
             nv = nfci["value"].dropna()
             nlast = float(nv.iloc[-1])
@@ -2007,18 +2134,16 @@ with tabs[5]:
 def _tab_econ_calendar():
     # No shared state: this tab re-calls its own cached loader(s)
     # below, so there is nothing to reload here.
-    try:
-        events, cal_ts = load_calendar()
-        err = None
-    except Exception as e:  # noqa: BLE001 - banner below, retry next tick
-        events, cal_ts, err = [], None, str(e)
+    (events, cal_ts), err = _secondary_load(
+        "calendar", load_calendar, lambda e: ([], None))
     st.caption(f"Fetched {cal_ts.astimezone(ZoneInfo('America/Toronto')):%b %d, %Y · %I:%M %p ET} "
                "(cached up to 1h) · Source: Nasdaq." if cal_ts else
                "Source: Nasdaq.")
     GL.show("Economic Calendar")
     if err:
-        st.warning(f"Calendar feed unavailable: {err}")
-    elif events:
+        st.warning(f"Calendar feed {'partial' if events else 'unavailable'}: "
+                   f"{err} — retrying in ~15 min (not cached as complete).")
+    if events:
         st.subheader(f"US economic calendar — this week + next 7 days ({len(events)})")
         # Streamlined filters: one search box (matches date, time, event,
         # forecast, previous, actual) + impact selector.
@@ -2073,7 +2198,7 @@ def _tab_econ_calendar():
                    "The period in brackets is the reference period each release "
                    "reports (e.g. CPI (Sep), GDP (Q3)), derived from each "
                    "indicator's standard reporting lag.")
-    else:
+    elif not err:
         st.info("No events found.")
 
 with tabs[6]:
@@ -2085,11 +2210,8 @@ def _tab_earnings():
     _s = load_dashboard_state()
     _today = _s["today"]
     history_mtime = _s["history_mtime"]
-    try:
-        earnings, earn_ts = load_earnings()
-        err = None
-    except Exception as e:  # noqa: BLE001 - banner below, retry next tick
-        earnings, earn_ts, err = [], None, str(e)
+    (earnings, earn_ts), err = _secondary_load(
+        "earnings", load_earnings, lambda e: ([], None))
     st.caption(f"Fetched {earn_ts.astimezone(ZoneInfo('America/Toronto')):%b %d, %Y · %I:%M %p ET} "
                "(cached up to 1h) · Source: Nasdaq; implied moves: Yahoo Finance "
                "option chains (CBOE fallback)."
@@ -2098,8 +2220,9 @@ def _tab_earnings():
                "(CBOE fallback).")
     GL.show("Earnings")
     if err:
-        st.warning(f"Earnings feed unavailable: {err}")
-    elif earnings:
+        st.warning(f"Earnings feed {'partial' if earnings else 'unavailable'}: "
+                   f"{err} — retrying in ~15 min (not cached as complete).")
+    if earnings:
         today_str = _today.isoformat()
         # .get() with defaults: never crash if a cached older payload
         # (e.g. from a previous deploy) lacks the newer keys.
@@ -2164,7 +2287,8 @@ def _tab_earnings():
             _urows = []
             for e in _up:
                 _sym = (e.get("symbol") or "").upper()
-                _iv = load_implied(_sym, e.get("date", ""), e.get("time") or "")
+                _iv = implied_or_none(_sym, e.get("date", ""),
+                                      e.get("time") or "")
                 _urows.append({
                     "Date": e.get("date", ""), "Symbol": _sym,
                     "Time": e.get("time") or "—",
@@ -2198,7 +2322,7 @@ def _tab_earnings():
                    "close-to-close move across the reaction session. Scorecard "
                    "accrues via the daily snapshot; META's Oct 21, 2026 implied "
                    "was reconstructed from the Oct 20 chain archive.")
-    else:
+    elif not err:
         st.info("No notable earnings in the last day / next 7 days.")
 
 with tabs[7]:
@@ -2217,7 +2341,11 @@ def _tab_gex():
                "(amplifies moves). Nearest 3 expiries, prior-day open interest. [gex-v5]")
 
     st.subheader("GEX history — SPY")
-    _gh, _gh_source = load_gex_history()
+    (_gh, _gh_source), _gh_err = _secondary_load(
+        "gex_history", load_gex_history, lambda e: (None, None))
+    if _gh_err:
+        st.caption(f"⚠️ {_gh_err} — retrying in ~15 min "
+                   "(not cached as current).")
     if _gh is None:
         st.info("\U0001F4CA GEX history is being collected — check back once "
                 "a few daily snapshots land.")
@@ -2403,15 +2531,17 @@ def _tab_fed_watch():
     _fw_warn = F.manual_constants_warning(_toronto_today())
     if _fw_warn:
         st.warning(_fw_warn)
-    try:
-        fw, fw_as_of = load_fedwatch_with_fallback()
-    except Exception as e:
-        st.warning(f"Fed Watch unavailable: {e}")
-        fw = None
+    (fw, fw_as_of, fw_fetched), fw_err = _secondary_load(
+        "fedwatch", load_fedwatch_with_fallback,
+        lambda e: (None, None, None))
+    if fw_err and not fw:
+        st.warning(f"Fed Watch unavailable: {fw_err}")
     if fw:
         if fw_as_of:
             st.info(f"Live ZQ futures unavailable — showing the last good "
-                    f"snapshot (as of {fw_as_of}).")
+                    f"snapshot (as of {fw_as_of}); retrying in ~15 min, "
+                    "↻ Refresh forces one attempt. The Macro score "
+                    "sleeve reads this same snapshot.")
         lo, hi = fw["target_range"]
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Effective fed funds rate",
@@ -2422,18 +2552,26 @@ def _tab_fed_watch():
         c3.metric("Next FOMC decision",
                   nxt["date"].strftime("%b %d"),
                   f"in {nxt['days_away']} days")
-        ten = load_ten_year()
+        ten = ten_year_or_none()
         c4.metric("10-year Treasury",
                   f"{ten[0]:.2f}%" if ten else "n/a",
                   help=(f"FRED DGS10 as of {ten[1]}" if ten
                         else "FRED DGS10 unavailable"))
-        st.caption(f"Odds stripped from ZQ futures on page load · effective rate "
+        if fw_fetched is not None:
+            _fw_stamp = (f"Odds stripped from ZQ futures fetched "
+                         f"{fw_fetched.astimezone(ZoneInfo('America/Toronto')):%b %d, %Y · %I:%M %p ET} "
+                         "(cached up to 15 min; ↻ Refresh reloads)")
+        else:
+            _fw_stamp = (f"Odds from the last-good snapshot as of "
+                         f"{fw_as_of} (live fetch failed; see above)")
+        st.caption(f"{_fw_stamp} · effective rate "
                    f"as of {fw['effective_date']} · 10Y is FRED DGS10 — the same "
                    "series Overview and Macro display.")
-        try:
-            fwh = load_fedwatch_history()
-        except Exception:
-            fwh = None
+        # Negative-cached ~15 min on failure (item 9) instead of
+        # retrying every 5-min tick; ZQ failures are also
+        # negative-cached inside fedwatch_v5.
+        fwh, _fwh_err = _secondary_load(
+            "fedwatch_history", load_fedwatch_history, lambda e: None)
         for m in fw["meetings"]:
             st.markdown(f"#### {m['date'].strftime('%B %d, %Y')} "
                         f"— decision day ({m['days_away']} days away)")
@@ -2447,7 +2585,11 @@ def _tab_fed_watch():
                         f"{m['date'].strftime('%b %d')} meeting — "
                         "probability history (90 days)"),
                     width="stretch", config=PLOTLY_CONFIG)
-        rates5y = load_fed_rates_5y()
+        rates5y, _r5_err = _secondary_load(
+            "fed_rates_5y", load_fed_rates_5y, lambda e: None)
+        if rates5y is None and _r5_err:
+            st.caption(f"Fed-funds 5y chart unavailable ({_r5_err}); "
+                       "retrying in ~15 min.")
         if rates5y is not None:
             st.plotly_chart(fed_rates_5y_chart(rates5y),
                             width="stretch", config=PLOTLY_CONFIG)

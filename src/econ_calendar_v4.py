@@ -12,6 +12,12 @@ favourable direction, "bad" (red) when it misses. The favourable direction
 is parsed from Nasdaq's own description text
 ("A higher than expected reading should be taken as positive/bullish ..."),
 with a keyword fallback for events whose description carries no read.
+
+Renamed econ_calendar_v3 -> econ_calendar_v4 (2026-12-28, audit
+Tier 2 item 9): days that fail to fetch now raise
+CalendarPartialError carrying the events that did load, instead
+of silently returning a partial week the app cached for an hour
+as if complete.
 """
 from __future__ import annotations
 
@@ -25,6 +31,20 @@ from zoneinfo import ZoneInfo
 API = "https://api.nasdaq.com/api/calendar/economicevents?date={date}"
 ET = ZoneInfo("America/Toronto")
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+
+
+class CalendarPartialError(Exception):
+    """Some days in the window failed; `partial` holds the events
+    that did load and `failed_dates` the ISO dates that did not.
+    Raised instead of returned so callers never cache the partial
+    week as a complete success (2026-12-28)."""
+
+    def __init__(self, partial, failed_dates):
+        super().__init__(
+            "economic calendar incomplete: no data for "
+            + ", ".join(failed_dates))
+        self.partial = partial
+        self.failed_dates = list(failed_dates)
 
 _HIGH = (
     "rate decision", "fomc statement", "fomc minutes", "press conference",
@@ -207,11 +227,13 @@ def fetch_calendar(days: int = 7) -> list[dict]:
     events, seen = [], set()
     day = week_start.date()
     fetched_any = False
+    failed_dates = []
     while day <= end_day:
         try:
             rows = _fetch_day(day)
             fetched_any = True
         except Exception:
+            failed_dates.append(day.isoformat())
             day += timedelta(days=1)
             continue
         for r in rows:
@@ -249,4 +271,6 @@ def fetch_calendar(days: int = 7) -> list[dict]:
     if not fetched_any:
         raise RuntimeError("Nasdaq economic calendar API unreachable.")
     events.sort(key=lambda x: x["datetime_utc"])
+    if failed_dates:
+        raise CalendarPartialError(events, failed_dates)
     return events

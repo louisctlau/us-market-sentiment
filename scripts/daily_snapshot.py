@@ -44,7 +44,8 @@ from src.data_v4 import (  # noqa: E402
     CROSS_ASSETS, INDICES, SECTORS, VOL_EXTRA, VOL_MACRO, fetch_all,
     fetch_history,
 )
-from src.earnings import fetch_earnings  # noqa: E402
+from src.earnings_v2 import (  # noqa: E402
+    EarningsPartialError, fetch_earnings)
 from src.earnings_iv_v6 import implied_move, realized_move  # noqa: E402
 from src.news import fetch_headlines, risk_meter  # noqa: E402
 from src.technicals import technical_snapshot  # noqa: E402
@@ -147,6 +148,11 @@ def maintain_earnings(data: dict, today: str) -> list[str]:
     entries = {(e["ticker"], e["date"]): e for e in data.get("earnings", [])}
     try:
         rows = fetch_earnings(days=8, past_days=3)
+    except EarningsPartialError as e:
+        # Partial window: capture implied for the names that did
+        # load rather than losing the whole scorecard update.
+        rows = e.partial
+        notes.append(f"earnings calendar partial: {e}")
     except Exception:
         rows = []
     for r in rows:

@@ -18,6 +18,12 @@ for those days) and news_risk / zero-gamma are null. Live snapshots
 Earnings scorecard entries live under "earnings":
     {ticker, date, time, implied_pct, implied_asof, implied_source,
      pre_close, post_close, realized_pct}
+
+Renamed history -> history_v2 (2026-12-28, audit Tier 2 items
+17/15): snapshot_staleness() below is the pure stale-snapshot
+alarm (expected latest session vs the record on file, fail-closed
+past the NYSE calendar's coverage).
+
 Implied moves are captured from the live CBOE chain BEFORE the print
 (or, for META 2026-10-21, reconstructed from the daily chain archive) —
 never backfilled after the fact. Realized = |post_close/pre_close - 1|
@@ -116,3 +122,79 @@ def earnings_entries(data: dict | None = None) -> list[dict]:
     data = data if data is not None else load_history()
     return sorted(data.get("earnings", []),
                   key=lambda e: (e.get("date", ""), e.get("ticker", "")))
+
+
+# --- stale-snapshot alarm (2026-12-28, audit Tier 2 item 17) ---
+# The daily snapshot cron runs weekdays ~17:30 ET. The expected
+# latest record is the most recent NYSE session whose snapshot
+# should have landed by now, with a grace window so the alarm
+# does not fire while the 17:30 run is still in flight.
+SNAPSHOT_GRACE_HOUR_ET = 18.5  # 6:30 PM ET
+
+
+def _is_session(d: date, holidays) -> bool:
+    return d.weekday() < 5 and d.isoformat() not in holidays
+
+
+def expected_snapshot_date(today: date, hour_et: float, holidays,
+                           coverage_end: date) -> date | None:
+    """Latest session date a snapshot should exist for, or None
+    when `today` is past the holiday calendar's coverage — past
+    coverage a 2028 holiday would read as a session day, so the
+    alarm fails closed (unknown) instead of guessing (item 15)."""
+    if today > coverage_end:
+        return None
+    d = today
+    if not (_is_session(d, holidays) and hour_et >= SNAPSHOT_GRACE_HOUR_ET):
+        d -= timedelta(days=1)
+    while not _is_session(d, holidays):
+        d -= timedelta(days=1)
+    return d
+
+
+def snapshot_staleness(latest: str | None, today: date, hour_et: float,
+                       holidays, coverage_end: date) -> dict:
+    """{state: 'current'|'stale'|'unknown', latest, expected,
+    sessions_behind, message} — message carries honest ET dates;
+    the caller colours current green and stale/unknown red."""
+    expected = expected_snapshot_date(today, hour_et, holidays,
+                                      coverage_end)
+    if expected is None:
+        return {"state": "unknown", "latest": latest,
+                "expected": None, "sessions_behind": None,
+                "message": ("Daily snapshot freshness unknown — NYSE "
+                            f"holiday calendar coverage ended "
+                            f"{coverage_end:%b %d, %Y}; extend "
+                            "_NYSE_HOLIDAYS in app.py.")}
+    exp_txt = f"{expected:%a %b %d, %Y} ET"
+    try:
+        latest_d = date.fromisoformat(latest) if latest else None
+    except ValueError:
+        latest_d = None
+    if latest_d is None:
+        return {"state": "stale", "latest": latest,
+                "expected": expected.isoformat(),
+                "sessions_behind": None,
+                "message": ("No daily snapshot on file — expected the "
+                            f"{exp_txt} session (weekdays after the "
+                            "close).")}
+    if latest_d >= expected:
+        return {"state": "current", "latest": latest,
+                "expected": expected.isoformat(),
+                "sessions_behind": 0,
+                "message": (f"Daily snapshot current: "
+                            f"{latest_d:%a %b %d, %Y} ET session "
+                            f"(expected {exp_txt}).")}
+    behind, d = 0, latest_d
+    while d < expected:
+        d += timedelta(days=1)
+        if _is_session(d, holidays):
+            behind += 1
+    return {"state": "stale", "latest": latest,
+            "expected": expected.isoformat(),
+            "sessions_behind": behind,
+            "message": (f"Daily snapshot STALE: latest is "
+                        f"{latest_d:%a %b %d, %Y} ET, expected "
+                        f"{exp_txt} — {behind} session"
+                        f"{'s' if behind != 1 else ''} behind. The "
+                        "weekday 5:30 PM ET snapshot may have failed.")}

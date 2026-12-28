@@ -1,8 +1,12 @@
-streamlit>=1.47,<2
-plotly>=5.24,<8
-yfinance>=0.2.40,<2
-pandas>=2.0,<4
-numpy>=1.26,<3
-requests>=2.31,<3
-curl-cffi>=0.7,<1  # Chrome impersonation: FRED downloads (fedwatch_v4.py) + Yahoo GEX chains (src/gex_v3.py)
-vaderSentiment>=3.3.2,<4  # headline sentiment for News Risk tab (src/news.py)
+# Pinned to the known-good versions verified locally 2026-12-28
+# (audit Tier 2 item 14) — a Streamlit Cloud rebuild can no longer
+# jump minors silently. Bump deliberately, one at a time, and
+# re-verify live; do not widen back to ranges.
+streamlit==1.64.0
+plotly==7.1.0
+yfinance==1.7.0
+pandas==3.0.6
+numpy==2.5.3
+requests==2.34.2
+curl-cffi==0.16.3  # Chrome impersonation: FRED downloads (fedwatch_v5.py) + Yahoo GEX chains (src/gex_v8.py)
+vaderSentiment==3.3.2  # headline sentiment for News Risk tab (src/news.py)

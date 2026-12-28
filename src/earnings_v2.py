@@ -1,5 +1,10 @@
 """Earnings calendar — yesterday's reported actuals + next N days, via Nasdaq's
-public calendar API (no key)."""
+public calendar API (no key).
+
+Renamed earnings -> earnings_v2 (2026-12-28, audit Tier 2 item 9):
+a day that fails all retries now raises EarningsPartialError
+carrying the rows that did load, instead of silently returning a
+partial list the app then cached for an hour as if complete."""
 from __future__ import annotations
 
 import re
@@ -9,6 +14,20 @@ from zoneinfo import ZoneInfo
 import requests
 
 _ET = ZoneInfo("America/Toronto")
+
+
+class EarningsPartialError(Exception):
+    """Some requested days failed; `partial` holds the rows that
+    did load and `failed_dates` the ISO dates that did not.
+    Raised instead of returned so callers never cache the partial
+    list as a complete success (2026-12-28)."""
+
+    def __init__(self, partial, failed_dates):
+        super().__init__(
+            "earnings calendar incomplete: no data for "
+            + ", ".join(failed_dates))
+        self.partial = partial
+        self.failed_dates = list(failed_dates)
 
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -67,12 +86,16 @@ def fetch_earnings(days: int = 7, past_days: int = 1,
     Sorted by date, then market cap desc.
     """
     rows: list[dict] = []
+    failed_dates: list[str] = []
     for i in range(-past_days, days):
         d = datetime.now(_ET).date() + timedelta(days=i)  # ET, not server-local
         ds = d.strftime("%Y-%m-%d")
         payload = None
         # The Nasdaq API intermittently blanks a date; retry so one hiccup
-        # doesn't wipe the whole "Reported yesterday" section.
+        # doesn't wipe the whole "Reported yesterday" section. A 200
+        # with an empty/null data block is a legitimately empty day
+        # (weekend/holiday) — success, not a failure; only a day with
+        # no 200 in 3 tries counts as failed (2026-12-28).
         for _ in range(3):
             try:
                 r = requests.get(
@@ -83,7 +106,8 @@ def fetch_earnings(days: int = 7, past_days: int = 1,
                     break
             except Exception:
                 continue
-        if not payload:
+        if payload is None:
+            failed_dates.append(ds)
             continue
         for row in payload.get("rows") or []:
             mcap_b = _parse_mcap(row.get("marketCap", ""))
@@ -100,4 +124,6 @@ def fetch_earnings(days: int = 7, past_days: int = 1,
                 "surprise": _parse_surprise(row.get("surprise")),
             })
     rows.sort(key=lambda r: (r["date"], -r["mcap_b"]))
+    if failed_dates:
+        raise EarningsPartialError(rows, failed_dates)
     return rows
