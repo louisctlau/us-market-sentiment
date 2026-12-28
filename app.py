@@ -25,7 +25,7 @@ from src import sentiment_v4 as S
 from src import sentiment_attrib as SA
 from src import earnings_iv_v6 as EIV
 from src import history_v2 as H
-from src.econ_calendar_v4 import CalendarPartialError, fetch_calendar
+from src.econ_calendar_v5 import CalendarPartialError, fetch_calendar
 from src.data_v4 import (
     CROSS_ASSETS,
     DEFENSIVE_SECTORS,
@@ -39,7 +39,7 @@ from src.data_v4 import (
     fetch_all,
     pct_change,
 )
-from src.earnings_v2 import EarningsPartialError, fetch_earnings
+from src.earnings_v3 import EarningsPartialError, fetch_earnings
 from src.news import fetch_headlines, risk_meter
 from src.technicals import ordinal, rsi, sma, technical_snapshot
 from src.vix_futures import fetch_vix_futures_curve
@@ -356,8 +356,11 @@ def load_calendar():
     try:
         return fetch_calendar(), datetime.now(timezone.utc)
     except CalendarPartialError as e:
+        # e.fetched_at is set on the last-good fallback: the caption
+        # must show when that calendar was actually fetched, not now.
         raise _PartialLoadError(
-            (e.partial, datetime.now(timezone.utc)), str(e)) from e
+            (e.partial, e.fetched_at or datetime.now(timezone.utc)),
+            str(e)) from e
 
 
 _gex_fail_cache: dict = {}
@@ -686,7 +689,8 @@ def load_earnings():
         return fetch_earnings(), datetime.now(timezone.utc)
     except EarningsPartialError as e:
         raise _PartialLoadError(
-            (e.partial, datetime.now(timezone.utc)), str(e)) from e
+            (e.partial, e.fetched_at or datetime.now(timezone.utc)),
+            str(e)) from e
 
 
 @st.cache_data(ttl=3600)

@@ -44,7 +44,7 @@ from src.data_v4 import (  # noqa: E402
     CROSS_ASSETS, INDICES, SECTORS, VOL_EXTRA, VOL_MACRO, fetch_all,
     fetch_history,
 )
-from src.earnings_v2 import (  # noqa: E402
+from src.earnings_v3 import (  # noqa: E402
     EarningsPartialError, fetch_earnings)
 from src.earnings_iv_v6 import implied_move, realized_move  # noqa: E402
 from src.news import fetch_headlines, risk_meter  # noqa: E402

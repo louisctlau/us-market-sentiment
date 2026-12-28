@@ -18,13 +18,28 @@ Tier 2 item 9): days that fail to fetch now raise
 CalendarPartialError carrying the events that did load, instead
 of silently returning a partial week the app cached for an hour
 as if complete.
+
+Renamed econ_calendar_v4 -> econ_calendar_v5 (2026-12-28 evening,
+Tier 2 live-verification hang): the Nasdaq API tarpitted (0 bytes,
+slow/no response) and the old sequential fetch — 8 days x 20s
+socket-inactivity timeout, unbounded on a slow drip — blocked the
+whole Streamlit script run for 9+ minutes, so every tab after
+Economic Calendar never rendered and other sessions queued on the
+cache_data lock. Days now fetch in parallel under one overall
+deadline (default 25s, chunked reads checked against it), and a
+total failure serves the process's last complete calendar,
+labelled with its actual fetch time via CalendarPartialError —
+never cached as a fresh success.
 """
 from __future__ import annotations
 
 import html
 import json
 import re
+import threading
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -39,12 +54,25 @@ class CalendarPartialError(Exception):
     Raised instead of returned so callers never cache the partial
     week as a complete success (2026-12-28)."""
 
-    def __init__(self, partial, failed_dates):
-        super().__init__(
+    def __init__(self, partial, failed_dates, fetched_at=None,
+                 stale=False, message=None):
+        super().__init__(message or (
             "economic calendar incomplete: no data for "
-            + ", ".join(failed_dates))
+            + ", ".join(failed_dates)))
         self.partial = partial
         self.failed_dates = list(failed_dates)
+        # When `partial` was actually fetched (last-good fallback);
+        # None means it was fetched just now. `stale` marks the
+        # last-good fallback so captions never imply freshness.
+        self.fetched_at = fetched_at
+        self.stale = stale
+
+
+# Last COMPLETE calendar fetched by this process: (events, fetched_at).
+# Served (labelled stale) when a later fetch fails outright, so a
+# Nasdaq outage degrades the tab instead of emptying/hanging it.
+_last_good: tuple | None = None
+_last_good_lock = threading.Lock()
 
 _HIGH = (
     "rate decision", "fomc statement", "fomc minutes", "press conference",
@@ -208,35 +236,92 @@ def _verdict(actual: str, forecast: str, previous: str, direction: int) -> str |
     return "good" if beat else "bad"
 
 
-def _fetch_day(day) -> list[dict]:
+def _fetch_day(day, timeout: float = 10) -> list[dict]:
     # NOTE: the API is off by one — ?date=X returns the calendar for X-1
     # (verified across multiple days). Request day+1, label rows as `day`.
+    # `timeout` is a TOTAL budget, not just socket inactivity: the body
+    # is read in chunks against a monotonic deadline, so a slow-drip
+    # tarpit (bytes arriving just inside the socket timeout) cannot
+    # stretch the fetch past it (2026-12-28 hang).
     req = urllib.request.Request(
         API.format(date=(day + timedelta(days=1)).isoformat()), headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.loads(resp.read())
+    deadline = time.monotonic() + timeout
+    chunks, total = [], 0
+    with urllib.request.urlopen(req, timeout=max(1.0, timeout)) as resp:
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"Nasdaq calendar fetch for {day} exceeded {timeout:.0f}s")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 5_000_000:
+                raise ValueError(f"Nasdaq calendar response for {day} too large")
+            chunks.append(chunk)
+    data = json.loads(b"".join(chunks))
     return data.get("data", {}).get("rows", []) or []
 
 
-def fetch_calendar(days: int = 7) -> list[dict]:
+def fetch_calendar(days: int = 7, deadline_s: float = 25) -> list[dict]:
+    """This week + next `days` days. Bounded: all days fetch in
+    parallel and the call returns/raises within ~deadline_s even if
+    Nasdaq tarpits every request (the old sequential 8 x 20s fetch
+    blocked the whole app for 9+ min on 2026-12-28). Partial results
+    raise CalendarPartialError; a total failure raises it carrying
+    the last complete calendar (stale=True, real fetch stamp) when
+    this process has one, else RuntimeError. Failures are raised,
+    never returned, so nothing caches them as success."""
+    global _last_good
     now_et = datetime.now(ET)
     week_start = (now_et - timedelta(days=now_et.weekday())).replace(
         hour=0, minute=0, second=0, microsecond=0)
     end_day = (datetime.now(timezone.utc) + timedelta(days=days)).date()
+    day_list = []
+    day = week_start.date()
+    while day <= end_day:
+        day_list.append(day)
+        day += timedelta(days=1)
+
+    per_day_timeout = min(10.0, deadline_s)
+    rows_by_day: dict = {}
+    failed_dates = []
+    pool = ThreadPoolExecutor(max_workers=len(day_list),
+                              thread_name_prefix="econ-cal")
+    try:
+        futures = {pool.submit(_fetch_day, d, per_day_timeout): d
+                   for d in day_list}
+        done, pending = wait(futures, timeout=deadline_s)
+        for fut in pending:
+            fut.cancel()
+            failed_dates.append(futures[fut].isoformat())
+        for fut in done:
+            d = futures[fut]
+            try:
+                rows_by_day[d] = fut.result()
+            except Exception:
+                failed_dates.append(d.isoformat())
+    finally:
+        # Never block the caller on tarpitted threads; each is bounded
+        # by its own total timeout and dies on its own.
+        pool.shutdown(wait=False, cancel_futures=True)
+    failed_dates.sort()
+
+    if not rows_by_day:
+        with _last_good_lock:
+            last = _last_good
+        if last is not None:
+            events, fetched_at = last
+            raise CalendarPartialError(
+                events, failed_dates, fetched_at=fetched_at, stale=True,
+                message="Nasdaq economic calendar unreachable — showing "
+                        f"the last complete calendar fetched "
+                        f"{fetched_at:%Y-%m-%d %H:%M} UTC")
+        raise RuntimeError("Nasdaq economic calendar API unreachable.")
 
     events, seen = [], set()
-    day = week_start.date()
-    fetched_any = False
-    failed_dates = []
-    while day <= end_day:
-        try:
-            rows = _fetch_day(day)
-            fetched_any = True
-        except Exception:
-            failed_dates.append(day.isoformat())
-            day += timedelta(days=1)
-            continue
-        for r in rows:
+    for day in day_list:
+        for r in rows_by_day.get(day, []):
             if r.get("country") != "United States":
                 continue
             title = _clean(r.get("eventName"))
@@ -267,10 +352,9 @@ def fetch_calendar(days: int = 7) -> list[dict]:
                 "released": actual != "—",
                 "period": _period(title, dt),
             })
-        day += timedelta(days=1)
-    if not fetched_any:
-        raise RuntimeError("Nasdaq economic calendar API unreachable.")
     events.sort(key=lambda x: x["datetime_utc"])
     if failed_dates:
         raise CalendarPartialError(events, failed_dates)
+    with _last_good_lock:
+        _last_good = (events, datetime.now(timezone.utc))
     return events

@@ -225,3 +225,64 @@ def test_snapshot_alarm_fails_closed_past_coverage():
     out = staleness("2027-12-31", date(2028, 1, 3), 12.0)
     assert out["state"] == "unknown"
     assert out["expected"] is None
+
+
+# --- Nasdaq calendar bounded fetch (2026-12-28 evening hang) ---
+# Nasdaq tarpitted and the sequential day fetches blocked the whole
+# app 9+ min. These pin the overall deadline + last-good fallback.
+
+import time as _time
+from datetime import datetime as _dt, timezone as _tz
+
+from src import earnings_v3 as EARN
+from src import econ_calendar_v5 as CAL
+
+
+def test_calendar_fetch_bounded_when_nasdaq_tarpits(monkeypatch):
+    def tarpitted(day, timeout=10):
+        _time.sleep(30)  # far past the deadline; must not be awaited
+        return []
+    monkeypatch.setattr(CAL, "_fetch_day", tarpitted)
+    monkeypatch.setattr(CAL, "_last_good", None)
+    t0 = _time.monotonic()
+    with pytest.raises(RuntimeError):
+        CAL.fetch_calendar(deadline_s=1)
+    assert _time.monotonic() - t0 < 5
+
+
+def test_calendar_total_failure_serves_last_good_labelled(monkeypatch):
+    stamp = _dt(2026, 12, 28, 15, 0, tzinfo=_tz.utc)
+    monkeypatch.setattr(CAL, "_last_good", ([{"event": "CPI"}], stamp))
+    monkeypatch.setattr(
+        CAL, "_fetch_day",
+        lambda day, timeout=10: (_ for _ in ()).throw(TimeoutError()))
+    with pytest.raises(CAL.CalendarPartialError) as ei:
+        CAL.fetch_calendar(deadline_s=5)
+    assert ei.value.partial == [{"event": "CPI"}]
+    assert ei.value.stale is True
+    assert ei.value.fetched_at == stamp
+
+
+def test_earnings_fetch_bounded_when_nasdaq_tarpits(monkeypatch):
+    def tarpitted(ds, timeout=10):
+        _time.sleep(30)
+        return {}
+    monkeypatch.setattr(EARN, "_fetch_day_earnings", tarpitted)
+    monkeypatch.setattr(EARN, "_last_good", None)
+    t0 = _time.monotonic()
+    with pytest.raises(EARN.EarningsPartialError) as ei:
+        EARN.fetch_earnings(deadline_s=1)
+    assert ei.value.partial == []
+    assert _time.monotonic() - t0 < 5
+
+
+def test_earnings_total_failure_serves_last_good_labelled(monkeypatch):
+    stamp = _dt(2026, 12, 28, 15, 0, tzinfo=_tz.utc)
+    monkeypatch.setattr(EARN, "_last_good", ([{"symbol": "NVDA"}], stamp))
+    monkeypatch.setattr(EARN, "_fetch_day_earnings",
+                        lambda ds, timeout=10: None)
+    with pytest.raises(EARN.EarningsPartialError) as ei:
+        EARN.fetch_earnings(deadline_s=5)
+    assert ei.value.partial == [{"symbol": "NVDA"}]
+    assert ei.value.stale is True
+    assert ei.value.fetched_at == stamp
